@@ -1632,6 +1632,72 @@ describe("React application shell", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/adaptive-charging/resume", expect.objectContaining({ method: "POST" })));
   });
 
+  it("resumes Adaptive Charging from the battery strategy after confirmation", async () => {
+    const fetchMock = mockApi("succeeded", true);
+    const originalFetch = fetchMock.getMockImplementation()!;
+    const resumePath = "/api/adaptive-charging/resume";
+    const pauseEndsAt = new Date(Date.now() + 60_000).toISOString();
+    let paused = true;
+    let rejected = true;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input).endsWith(resumePath)) {
+        if (rejected) return { ok: false, status: 503, json: async () => ({ error: "Resume temporarily unavailable" }) } as Response;
+        paused = false;
+        return { ok: true, status: 200, json: async () => ({ ...adaptiveCharging, paused: false, pausedUntil: null }) } as Response;
+      }
+      if (String(input).endsWith("/api/status")) {
+        return { ok: true, status: 200, json: async () => ({
+          ...status,
+          batteryStrategy: {
+            kind: "manual", title: "Manual control",
+            description: paused ? "A manual battery action paused Adaptive Charging." : "The latest direct battery command remains in effect.",
+            manualOverride: { active: true, until: paused ? pauseEndsAt : null },
+          },
+        }) } as Response;
+      }
+      return originalFetch(input, init);
+    });
+    render(<MemoryRouter initialEntries={["/battery"]}><AppProviders><App /></AppProviders></MemoryRouter>);
+
+    const resumeLabel = "Resume Adaptive Charging";
+    const resume = await screen.findByRole("button", { name: resumeLabel });
+    fireEvent.click(resume);
+    const dialog = screen.getByRole("dialog", { name: resumeLabel });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(fetchMock).not.toHaveBeenCalledWith(resumePath, expect.anything());
+
+    fireEvent.click(resume);
+    fireEvent.click(screen.getByRole("button", { name: "Resume automation" }));
+    expect(await screen.findByText("Resume temporarily unavailable")).toHaveAttribute("role", "alert");
+    await waitFor(() => expect(resume).toBeEnabled());
+
+    rejected = false;
+    fireEvent.click(resume);
+    fireEvent.click(screen.getByRole("button", { name: "Resume automation" }));
+    expect(await screen.findByText("Adaptive Charging resumed. A fresh plan has been queued.")).toBeVisible();
+    await waitFor(() => expect(screen.queryByRole("button", { name: resumeLabel })).not.toBeInTheDocument());
+    expect(screen.getByText("Until changed")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith(resumePath, expect.objectContaining({ method: "POST" }));
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/device-commands", expect.objectContaining({ method: "POST" }));
+  });
+
+  it.each([
+    ["an untimed manual override", "manual", null],
+    ["active Disaster Prep", "backup-preparation", new Date(Date.now() + 60_000).toISOString()],
+  ])("hides the battery resume control during %s", async (_label, kind, until) => {
+    const fetchMock = mockApi("succeeded", true);
+    const originalFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => String(input).endsWith("/api/status")
+      ? { ok: true, status: 200, json: async () => ({ ...status, batteryStrategy: {
+        ...status.batteryStrategy, kind, title: "Override active", manualOverride: { active: true, until },
+      } }) } as Response
+      : originalFetch(input, init));
+    render(<MemoryRouter initialEntries={["/battery"]}><AppProviders><App /></AppProviders></MemoryRouter>);
+
+    expect(await screen.findByRole("heading", { name: "Override active" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Resume Adaptive Charging" })).not.toBeInTheDocument();
+  });
+
   it.each([
     [
       "Running",

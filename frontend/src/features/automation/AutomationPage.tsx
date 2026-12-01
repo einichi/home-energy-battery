@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { useDialogFocus } from "../../hooks/useDialogFocus";
 import {
   createAwayPeriod,
   deleteAwayPeriod,
@@ -25,6 +24,8 @@ import type {
   CommandReceipt,
 } from "../../api/contracts";
 import { updateConfig } from "../../api/queries";
+import { AutomationConfirmationDialog } from "./AutomationConfirmationDialog";
+import type { AutomationConfirmation } from "./AutomationConfirmationDialog";
 import { DemandGuardRestoreControl } from "./DemandGuardRestoreControl";
 import { AwayFuelCellForecast } from "./AwayFuelCellForecast";
 import { AwayReserveControl } from "./AwayReserveControl";
@@ -36,12 +37,6 @@ import { useTranslation } from "react-i18next";
 type AutomationView = "plan" | "performance" | "configuration";
 type Prerequisite = { label: string; ready: boolean; detail: string; action: string; href: string };
 type ActionResult = { ok: boolean; message: string } | null;
-type Confirmation = {
-  title: string;
-  impact: string;
-  confirmLabel: string;
-  run: () => Promise<void>;
-} | null;
 type AwayDraft = {
   mode: "create" | "edit" | "extend";
   id: string | null;
@@ -188,34 +183,6 @@ function Activity({ adaptive, guard, receipts }: { adaptive: AdaptiveChargingSta
       <div className="section-heading"><div><p className="eyebrow">{t("auditTrail")}</p><h2 id="automation-activity-heading">{t("recentActivity")}</h2></div></div>
       {rows.length ? <div className="table-scroll"><table><thead><tr><th>{t("severity")}</th><th>{t("time")}</th><th>{t("actor")}</th><th>{t("actionAndReason")}</th><th>{t("result")}</th></tr></thead><tbody>{rows.map((entry, index) => <tr key={`${entry.at}:${entry.actor}:${index}`}><td><span className="event-severity" data-kind={entry.kind}>{entry.kind}</span></td><td>{formatDateTime(entry.at)}</td><td>{t(entry.actor)}</td><td>{formatDateTimesInText(entry.message)}</td><td>{t(entry.result)}</td></tr>)}</tbody></table></div> : <p className="automation-empty">{t("noAutomationActivityHasBeenRecordedYet")}</p>}
     </section>
-  );
-}
-
-function ConfirmationDialog({ confirmation, close }: { confirmation: NonNullable<Confirmation>; close: () => void }) {
-  const { t } = useTranslation("automation");
-  const [busy, setBusy] = useState(false);
-  const dialogRef = useDialogFocus<HTMLElement>(close);
-  const run = async () => {
-    setBusy(true);
-    try {
-      await confirmation.run();
-      close();
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="modal-backdrop" role="presentation">
-      <section className="command-dialog panel" role="dialog" aria-modal="true" aria-labelledby="automation-confirm-title" ref={dialogRef} tabIndex={-1}>
-        <p className="eyebrow">{t("reviewAutomationChange")}</p>
-        <h2 id="automation-confirm-title">{confirmation.title}</h2>
-        <p className="impact-note">{confirmation.impact}</p>
-        <div className="button-row dialog-actions">
-          <button className="button secondary" type="button" disabled={busy} onClick={close}>{t("cancel")}</button>
-          <button className="button primary" type="button" disabled={busy} onClick={() => void run()}>{busy ? "Applying…" : confirmation.confirmLabel}</button>
-        </div>
-      </section>
-    </div>
   );
 }
 
@@ -405,7 +372,8 @@ export function AutomationPage() {
   const [awayResult, setAwayResult] = useState<ActionResult>(null);
   const [adaptiveResult, setAdaptiveResult] = useState<ActionResult>(null);
   const [guardResult, setGuardResult] = useState<ActionResult>(null);
-  const [confirmation, setConfirmation] = useState<Confirmation>(null);
+  const [confirmation, setConfirmation] = useState<AutomationConfirmation | null>(null);
+  const closeConfirmation = useCallback(() => setConfirmation(null), []);
   const { config, status, batteryReadings, batteryReadingsStale, replaceConfig, refresh: refreshStatus } = useEnergyStatus();
   const reserve = batteryReadings?.reserve;
   const { adaptive, rules, away, receipts, error, refresh, replaceRules } = useAutomation();
@@ -432,7 +400,7 @@ export function AutomationPage() {
     try {
       if (name === "recalculate") await recalculateAdaptiveCharging();
       else await resumeAdaptiveCharging();
-      setPlanResult({ ok: true, message: name === "recalculate" ? "Plan recalculated successfully." : "Adaptive Charging resumed. A fresh plan has been queued." });
+      setPlanResult({ ok: true, message: name === "recalculate" ? "Plan recalculated successfully." : t("adaptiveChargingResumed") });
       refresh();
       refreshStatus();
     } catch (reason) {
@@ -627,7 +595,9 @@ export function AutomationPage() {
           </div>
         </section>
 
-        <section className="panel automation-plan" aria-labelledby="automation-plan-heading"><div className="section-heading"><div><p className="eyebrow">{t("todayAndTonight")}</p><h2 id="automation-plan-heading">{t("sharedAutomationTimeline")}</h2></div><div className="automation-plan-actions"><span className="sample-count">{adaptive?.plan?.timeline?.length ?? 0} {" " + t("intervals") + ""}</span><button className="quiet-button" type="button" disabled={busy !== null || !adaptive?.enabled || !configurationReady} onClick={() => void runPlanAction("recalculate")}>{busy === "recalculate" ? "Recalculating…" : "Recalculate plan"}</button>{adaptive?.paused ? <button className="button primary" type="button" disabled={busy !== null || !configurationReady} onClick={() => setConfirmation({ title: "Resume Adaptive Charging", impact: "Adaptive Charging will clear the current pause and recalculate its plan. It may resume control of battery charging when the next eligible discounted window begins. Active Disaster Prep still takes priority.", confirmLabel: "Resume automation", run: () => runPlanAction("resume") })}>{t("resume")}</button> : null}</div></div>
+        <section className="panel automation-plan" aria-labelledby="automation-plan-heading"><div className="section-heading"><div><p className="eyebrow">{t("todayAndTonight")}</p><h2 id="automation-plan-heading">{t("sharedAutomationTimeline")}</h2></div><div className="automation-plan-actions"><span className="sample-count">{adaptive?.plan?.timeline?.length ?? 0} {" " + t("intervals") + ""}</span><button className="quiet-button" type="button" disabled={busy !== null || !adaptive?.enabled || !configurationReady} onClick={() => void runPlanAction("recalculate")}>{busy === "recalculate" ? "Recalculating…" : "Recalculate plan"}</button>
+          {adaptive?.paused ? <button className="button primary" type="button" disabled={busy !== null || !configurationReady} onClick={() => setConfirmation({ title: t("resumeAdaptiveCharging"), impact: t("resumeAdaptiveChargingImpact"), confirmLabel: t("confirmResumeAutomation"), run: () => runPlanAction("resume") })}>{t("resume")}</button> : null}
+        </div></div>
           {adaptive?.planningBlock && Boolean(adaptive.plan?.timeline?.length || adaptive.plan?.slots?.length) ? <p className="section-copy">{t("previousChargingPlan")}</p> : null}
           <Timeline items={adaptive?.plan?.timeline} /><div className="selected-windows"><h3>{t("selectedDiscountedWindows")}</h3>{adaptive?.plan?.slots?.length ? <div>{adaptive.plan.slots.map((slot, index) => <article key={`${slot.start}:${index}`}><span>{t(slot.label ?? "Discounted rate")}</span><strong>{t("{start}–{end}", { start: formatTime(slot.start), end: formatTime(slot.end) })}</strong><small>{formatWh(slot.targetWh)} {" " + t("planned80e610") + ""}{slot.targetSocPercent == null ? "" : ` · target ${formatPercent(slot.targetSocPercent)}`}</small></article>)}</div> : <p>{t("noDiscountedChargingWindowIsSelectedForThisPlan")}</p>}</div>{planResult ? <p className={`inline-save-result ${planResult.ok ? "success" : "failure"}`} role={planResult.ok ? "status" : "alert"}>{planResult.message}</p> : null}</section>
 
@@ -641,7 +611,7 @@ export function AutomationPage() {
         <form id="adaptive-settings" className="panel automation-settings-form" key={`adaptive:${JSON.stringify(config?.adaptiveCharging)}:${JSON.stringify(config?.batteryCapabilities)}`} onSubmit={submitAdaptive}><div className="section-heading"><div><p className="eyebrow">{t("planningSettings")}</p><h2>{t("adaptiveChargingConfiguration")}</h2><p className="section-copy">{t("changesInvalidateTheCurrentPlanAndQueueARecalculation")}</p></div></div><label className="automation-toggle"><input name="enabled" type="checkbox" defaultChecked={config?.adaptiveCharging?.enabled === true} /><span><strong>{t("enableAdaptiveCharging")}</strong><small>{t("allowTheApplicationToSelectAndOperateDiscountedChargingW39f85b")}</small></span></label><div className="automation-form-grid"><label className="field">{t("latitude")}<input name="latitude" type="number" min="-90" max="90" step="0.000001" required defaultValue={config?.adaptiveCharging?.latitude ?? ""} /></label><label className="field">{t("longitude")}<input name="longitude" type="number" min="-180" max="180" step="0.000001" required defaultValue={config?.adaptiveCharging?.longitude ?? ""} /></label><label className="field">{t("arrayPeakCapacity")}<div className="input-suffix"><input name="arrayPeakKw" type="number" min="0.1" step="0.1" required defaultValue={config?.adaptiveCharging?.arrayPeakKw ?? ""} /><span>{t("kw")}</span></div></label><label className="field">{t("panelTilt")}<div className="input-suffix"><input name="panelTiltDegrees" type="number" min="0" max="90" step="1" required defaultValue={config?.adaptiveCharging?.panelTiltDegrees ?? 30} /><span>{t("°")}</span></div></label><label className="field">{t("panelAzimuth")}<div className="input-suffix"><input name="panelAzimuthDegrees" type="number" min="-180" max="180" step="1" required defaultValue={config?.adaptiveCharging?.panelAzimuthDegrees ?? 0} /><span>{t("°")}</span></div></label><label className="field">{t("initialSystemLoss")}<div className="input-suffix"><input name="systemLossPercent" type="number" min="0" max="50" step="1" required defaultValue={config?.adaptiveCharging?.systemLossPercent ?? 14} /><span>{t("%")}</span></div></label><label className="field">{t("maximumOffPeakSOC")}<div className="input-suffix"><input name="targetSocPercent" type="number" min="50" max="100" step="1" required defaultValue={config?.adaptiveCharging?.targetSocPercent ?? 100} /><span>{t("%")}</span></div></label><label className="field">{t("forecastConfidenceMargin")}<div className="input-suffix"><input name="forecastMarginPercent" type="number" min="0" max="50" step="1" required defaultValue={config?.adaptiveCharging?.forecastMarginPercent ?? 10} /><span>{t("%")}</span></div></label><label className="field">{t("usableBatteryCapacity")}<div className="input-suffix"><input name="usableCapacityKwh" type="number" min="0.1" step="0.1" required defaultValue={config?.batteryCapabilities?.usableCapacityKwh ?? ""} /><span>{t("kwh")}</span></div></label><label className="field">{t("maximumChargePower")}<div className="input-suffix"><input name="maximumChargeWatts" type="number" min="50" step="1" required defaultValue={config?.batteryCapabilities?.maximumChargeWatts ?? ""} /><span>{t("w")}</span></div></label><label className="field">{t("roundTripEfficiency")}<div className="input-suffix"><input name="roundTripEfficiencyPercent" type="number" min="50" max="100" step="1" required defaultValue={Math.round((config?.batteryCapabilities?.roundTripEfficiency ?? 0.9) * 100)} /><span>{t("%")}</span></div></label></div><div className="form-footer"><button className="button primary" type="submit" disabled={busy !== null || !config}>{busy === "adaptive-config" ? "Saving…" : "Review and save"}</button>{adaptiveResult ? <p className={`inline-save-result ${adaptiveResult.ok ? "success" : "failure"}`} role={adaptiveResult.ok ? "status" : "alert"}>{adaptiveResult.message}</p> : null}</div></form>
         <form className="panel automation-settings-form" key={`guard:${JSON.stringify(guard)}`} onSubmit={submitGuard}><div className="section-heading"><div><p className="eyebrow">{t("breakerProtection")}</p><h2>{t("demandGuardConfiguration")}</h2><p className="section-copy">{t("demandGuardPausesBatteryChargingBeforeGridImportReachesTec2102")}</p></div></div><label className="automation-toggle"><input name="enabled" type="checkbox" defaultChecked={guard?.enabled === true} /><span><strong>{t("enableDemandGuard")}</strong><small>{t("permitStandbyAndAutoModeChangesWhenProtectingBreakerHeadc1d5bc")}</small></span></label><label className="automation-toggle compact"><input name="dashboardWarningEnabled" type="checkbox" defaultChecked={guard?.dashboardWarningEnabled !== false} /><span><strong>{t("showBreakerRiskWarning")}</strong><small>{t("surfaceApproachingInterventionsInGlobalStatus")}</small></span></label><div className="automation-form-grid guard"><label className="field">{t("breakerLimit")}<div className="input-suffix"><input name="breakerAmps" type="number" min="1" max="400" step="1" required defaultValue={guard?.conditions?.breakerAmps ?? 40} /><span>{t("a")}</span></div></label><label className="field">{t("reservedHeadroom")}<div className="input-suffix"><input name="reserveAmps" type="number" min="0" max="200" step="1" required defaultValue={guard?.conditions?.reserveAmps ?? 5} /><span>{t("a")}</span></div></label><label className="field">{t("restoreBelow")}<div className="input-suffix"><input name="restoreBelowAmps" type="number" min="1" max="400" step="1" required defaultValue={guard?.conditions?.restoreBelowAmps ?? 30} /><span>{t("a")}</span></div></label><label className="field">{t("restoreDelay")}<div className="input-suffix"><input name="restoreDelaySeconds" type="number" min="0" max="86400" step="30" required defaultValue={guard?.conditions?.restoreDelaySeconds ?? 300} /><span>{t("sec")}</span></div></label></div><div className="form-footer"><button className="button primary" type="submit" disabled={busy !== null}>{busy === "guard-config" ? "Saving…" : "Save Demand Guard"}</button>{guardResult ? <p className={`inline-save-result ${guardResult.ok ? "success" : "failure"}`} role={guardResult.ok ? "status" : "alert"}>{guardResult.message}</p> : null}</div></form></section> : null}
 
-      {confirmation ? <ConfirmationDialog confirmation={confirmation} close={() => setConfirmation(null)} /> : null}
+      {confirmation ? <AutomationConfirmationDialog confirmation={confirmation} close={closeConfirmation} /> : null}
     </main>
   );
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { NavLink } from "react-router-dom";
 import { useCommandLifecycle } from "../../app/providers";
+import { resumeAdaptiveCharging } from "../../api/automation";
 import {
   createSchedule,
   deleteSchedule,
@@ -26,6 +27,7 @@ import { formatDateTime, formatDateTimesInText, formatMonthDay, formatPercent, f
 import { useDialogFocus } from "../../hooks/useDialogFocus";
 import { useTranslation } from "react-i18next";
 import { useAwayReserve } from "../../hooks/useAwayReserve";
+import { AutomationConfirmationDialog } from "../automation/AutomationConfirmationDialog";
 import { AwayReserveStatus } from "../automation/AwayReserveControl";
 
 type ReviewCommand = DeviceCommand & {
@@ -313,7 +315,8 @@ function recurringWindow(startHour: number, endHour: number, label: string, tone
 
 export function BatteryPage({ view = "status" }: { view?: "status" | "schedules" | "backup" }) {
   const { t } = useTranslation("battery");
-  const { config, status, batteryReadings, loadingState, refresh } = useEnergyStatus();
+  const { t: tAutomation } = useTranslation("automation");
+  const { config, status, batteryReadings, loadingState, manualRefreshing, refresh } = useEnergyStatus();
   const { reserve: awayReserve, refresh: refreshAwayReserve } = useAwayReserve();
   const { history: batteryHistory, loading: batteryHistoryLoading, refresh: refreshBatteryHistory } = useHistoryRange(24 * 60 * 60_000);
   const { state, dispatch } = useCommandLifecycle();
@@ -323,6 +326,8 @@ export function BatteryPage({ view = "status" }: { view?: "status" | "schedules"
   const [backupAllowDemandGuard, setBackupAllowDemandGuard] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [review, setReview] = useState<ReviewCommand | null>(null);
+  const [resumeReview, setResumeReview] = useState(false);
+  const [resumeResult, setResumeResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [profile, setProfile] = useState("eco");
   const [reserve, setReserve] = useState(20);
   const [chargeTarget, setChargeTarget] = useState(500);
@@ -386,6 +391,11 @@ export function BatteryPage({ view = "status" }: { view?: "status" | "schedules"
   }, [status]);
 
   const battery = status?.energy?.battery;
+  const strategy = status?.batteryStrategy;
+  const manualOverride = strategy?.manualOverride;
+  const canResumeAdaptive = config?.adaptiveCharging?.enabled === true
+    && manualOverride?.active === true && Boolean(manualOverride.until)
+    && strategy?.kind !== "backup-preparation";
   const schedulesDisabled = config?.adaptiveCharging?.enabled === true;
   const chartSamples = useMemo(() => withLatestStatus(batteryHistory.samples, status), [batteryHistory.samples, status]);
   const host = status?.hosts?.battery ?? config?.batteryHost ?? "Configured storage battery";
@@ -411,6 +421,7 @@ export function BatteryPage({ view = "status" }: { view?: "status" | "schedules"
     return conflicts;
   }, [schedules, schedulesDisabled]);
   const openReview = (command: Omit<ReviewCommand, "id" | "target">) => {
+    setResumeResult(null);
     const next = { ...command, id: `${command.action}:${Date.now()}`, target: "battery" as const };
     dispatch({ type: "review", command: next });
     setReview(next);
@@ -425,6 +436,17 @@ export function BatteryPage({ view = "status" }: { view?: "status" | "schedules"
     refresh();
     refreshBatteryHistory();
     await loadOperations();
+  };
+  const closeResumeReview = useCallback(() => setResumeReview(false), []);
+  const resume = async () => {
+    try {
+      await resumeAdaptiveCharging();
+      setResumeResult({ ok: true, message: tAutomation("adaptiveChargingResumed") });
+    } catch (reason) {
+      setResumeResult({ ok: false, message: reason instanceof Error ? formatDateTimesInText(reason.message) : tAutomation("adaptiveChargingResumeFailed") });
+    } finally {
+      refresh();
+    }
   };
   const changeEverydaySetting = (change: () => void) => {
     everydayDirtyRef.current = true;
@@ -441,6 +463,7 @@ export function BatteryPage({ view = "status" }: { view?: "status" | "schedules"
     if (current.reserve !== baseline.reserve) changes.push({ action: "discharge-limit", payload: { percent: current.reserve } });
     if (current.chargeStart !== baseline.chargeStart || current.chargeEnd !== baseline.chargeEnd) changes.push({ action: "osaifu-charge-window", payload: { startHour: current.chargeStart, endHour: current.chargeEnd } });
     if (current.dischargeStart !== baseline.dischargeStart || current.dischargeEnd !== baseline.dischargeEnd) changes.push({ action: "osaifu-discharge-window", payload: { startHour: current.dischargeStart, endHour: current.dischargeEnd } });
+    setResumeResult(null);
     setEverydaySaving(true);
     setEverydayResult(null);
     try {
@@ -531,9 +554,14 @@ export function BatteryPage({ view = "status" }: { view?: "status" | "schedules"
       </section>
 
       <section className="panel strategy-panel">
-        <div><p className="eyebrow">{t("currentStrategy")}</p><h2>{status?.batteryStrategy?.title ?? "Determining ownership"}</h2><p>{formatDateTimesInText(status?.batteryStrategy?.description ?? "Waiting for current automation and override state.")}</p></div>
-        {status?.batteryStrategy?.manualOverride?.active ? <strong>{status.batteryStrategy.manualOverride.until ? `Until ${formatDateTime(status.batteryStrategy.manualOverride.until)}` : "Until changed"}</strong> : <span>{t("noManualOverride")}</span>}
+        <div><p className="eyebrow">{t("currentStrategy")}</p><h2>{strategy?.title ?? "Determining ownership"}</h2><p>{formatDateTimesInText(strategy?.description ?? "Waiting for current automation and override state.")}</p></div>
+        <div className="strategy-actions">
+          {manualOverride?.active ? <strong>{manualOverride.until ? t("manualOverrideUntil", { time: formatDateTime(manualOverride.until) }) : t("manualOverrideUntilChanged")}</strong> : <span>{t("noManualOverride")}</span>}
+          {canResumeAdaptive ? <button className="button primary" type="button" disabled={manualRefreshing || everydaySaving || resumeReview} onClick={() => { setResumeReview(true); setResumeResult(null); }}>{tAutomation("resumeAdaptiveCharging")}</button> : null}
+          {resumeResult ? <span className={`inline-save-result ${resumeResult.ok ? "success" : "failure"}`} role={resumeResult.ok ? "status" : "alert"}>{resumeResult.message}</span> : null}
+        </div>
       </section>
+      {resumeReview ? <AutomationConfirmationDialog confirmation={{ title: tAutomation("resumeAdaptiveCharging"), impact: tAutomation("resumeAdaptiveChargingImpact"), confirmLabel: tAutomation("confirmResumeAutomation"), run: resume }} close={closeResumeReview} /> : null}
 
       <section className="panel battery-timeline-panel">
         <div className="history-toolbar"><div><p className="eyebrow">{t("last24Hours")}</p><h2>{t("batteryPowerStateOfChargeAndPlannedWindows")}</h2></div><button className="quiet-button" type="button" onClick={refreshBatteryHistory}>{t("refresh")}</button></div>
