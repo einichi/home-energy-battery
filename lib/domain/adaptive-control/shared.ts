@@ -73,6 +73,8 @@ export interface PlanLike {
   warning?: string | null;
   createdAt?: string;
   forecastFetchedAt?: string | null;
+  forecastLastHour?: string | null;
+  horizonEnd?: string | null;
   plannedChargeKwh?: number;
   plannedStoredChargeKwh?: number;
   requiredGridChargeKwh?: number;
@@ -95,7 +97,7 @@ export interface PlanLike {
 }
 export interface StateLike {
   plan?: PlanLike | null;
-  forecast?: { fetchedAt?: string } | null;
+  forecast?: { fetchedAt?: string; hours?: Array<{ timestamp: string }> } | null;
   owner?: "adaptiveCharging" | null;
   activeSlot?: SlotLike | null;
   activePlanCreatedAt?: string | null;

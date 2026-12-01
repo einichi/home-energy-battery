@@ -55,8 +55,8 @@ export const adaptivePlanningCharacterizationCases = {
         temperatureC: 20,
       })),
       days: [
-        { date: "2026-07-11", sunrise: "2026-07-11T04:00:00.000Z", sunset: "2026-07-11T12:00:00.000Z" },
-        { date: "2026-07-12", sunrise: "2026-07-12T04:00:00.000Z", sunset: "2026-07-12T12:00:00.000Z" },
+        { date: "2026-01-01", sunrise: "2026-01-01T04:00:00.000Z", sunset: "2026-01-01T12:00:00.000Z" },
+        { date: "2026-01-02", sunrise: "2026-01-02T04:00:00.000Z", sunset: "2026-01-02T12:00:00.000Z" },
       ],
     };
     const plan = buildAdaptiveChargingPlan({

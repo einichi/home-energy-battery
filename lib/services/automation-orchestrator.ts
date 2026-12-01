@@ -6,6 +6,7 @@ import { adaptiveChargingConfiguredActive, adaptiveChargingShortfallMessage, ada
 import { adaptiveChargingAvailability, adaptiveChargingBaseAvailability } from "../domain/adaptive-planning.js";
 import type { OperationalOverridesState } from "../domain/operational-overrides.js";
 import { cachedForecastIsUsable, describeSolarForecastError } from "../domain/adaptive-availability.js";
+import { adaptiveForecastCoverage, coverageRefreshDue } from "../domain/adaptive-forecast-coverage.js";
 import { numericMetric } from "../domain/telemetry.js";
 import type { AutomationRuleCoordination } from "./automation-rule-evaluator.js";
 
@@ -78,7 +79,8 @@ export function createAutomationOrchestrator(dependencies: AutomationOrchestrato
   function observeAdaptiveCharging(config: ApplicationConfig, state: AdaptiveChargingState, telemetryInterrupted = false): void {
     if (!adaptiveChargingConfiguredActive(config)) return;
     const paused = state.pausedUntil && new Date(state.pausedUntil).getTime() > Date.now();
-    const forecastError = cachedForecastIsUsable(state) ? null : describeSolarForecastError(state.lastForecastError?.error);
+    const forecastError = cachedForecastIsUsable(state, new Date(), config) ? null
+      : describeSolarForecastError(state.lastForecastError?.error) ?? adaptiveForecastCoverage(config, state.forecast).reason;
     // Device health reports sustained telemetry loss, including pauses that
     // would otherwise look like plan unavailability before a plan exists.
     if (!paused && (!telemetryInterrupted || forecastError)) {
@@ -211,7 +213,6 @@ export function createAutomationOrchestrator(dependencies: AutomationOrchestrato
     if (adaptiveChargingEnabled) {
       context.phase = "evaluating adaptive charging";
       const state = await dependencies.readAdaptiveChargingState();
-      const forecastAge = startedAt.getTime() - new Date(state.forecast?.fetchedAt ?? 0).getTime();
       const failureAt = new Date(String(state.lastForecastError?.at ?? "")).getTime();
       const retryCount = Math.max(0, Number(state.lastForecastError?.retryCount) || 0);
       const retryDelayMs = Math.min(30 * 60_000, 60_000 * 2 ** Math.min(5, Math.max(0, retryCount - 1)));
@@ -219,7 +220,7 @@ export function createAutomationOrchestrator(dependencies: AutomationOrchestrato
       const retryDue = startedAt.getTime() >= rateLimitRetryAt
         && (!Number.isFinite(failureAt) || startedAt.getTime() - failureAt >= retryDelayMs);
       if (!status.unavailableEquipment?.length && adaptiveChargingAvailability(config, rules).available
-        && ((!Number.isFinite(forecastAge) || forecastAge >= dependencies.forecastRefreshMs)
+        && (coverageRefreshDue(config, state.forecast, startedAt, dependencies.forecastRefreshMs)
           && (!state.lastForecastError || retryDue))) {
         context.phase = "refreshing Open-Meteo forecast";
         await dependencies.refreshAdaptiveChargingForecast(config, { now: startedAt });

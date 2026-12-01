@@ -776,6 +776,30 @@ function mockApiWithGuardRestore(options: { triggered?: boolean; fail?: boolean;
 afterEach(() => vi.unstubAllGlobals());
 
 describe("React application shell", () => {
+  it("shows the planning failure returned by a recalculation instead of only HTTP 503", async () => {
+    const reason = "JMA forecast failed (Open-Meteo returned incomplete hourly solar forecast data).";
+    const fetchMock = mockApi("succeeded", true);
+    const originalFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, init) => String(input).endsWith("/api/adaptive-charging/recalculate")
+      ? Promise.resolve({ ok: false, status: 503, json: async () => ({ available: false, reason }) } as Response)
+      : originalFetch(input, init));
+    render(<MemoryRouter initialEntries={["/automation"]}><AppProviders><App /></AppProviders></MemoryRouter>);
+    const recalculate = await screen.findByRole("button", { name: "Recalculate plan" });
+    await waitFor(() => expect(recalculate).toBeEnabled());
+    fireEvent.click(recalculate);
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(screen.queryByText("Request failed with HTTP 503")).not.toBeInTheDocument();
+  });
+
+  it("shows usable forecast coverage independently from the plan horizon", async () => {
+    mockApi("succeeded", true, { forecast: { ...adaptiveCharging.forecast, coverage: {
+      available: true, availableThrough: automationEnd.toISOString(), requiredThrough: automationMiddle.toISOString(), reason: null,
+    } } });
+    render(<MemoryRouter initialEntries={["/automation"]}><AppProviders><App /></AppProviders></MemoryRouter>);
+    expect(await screen.findByText(/^Forecast available through/)).toBeVisible();
+    expect(screen.getByRole("heading", { name: /^Charge until/ })).toBeVisible();
+  });
+
   it("shows the Previous Runs forecast source while Adaptive Charging remains available", async () => {
     mockApi("succeeded", true, { forecast: { ...adaptiveCharging.forecast, source: "previous-runs" } });
     render(<MemoryRouter initialEntries={["/automation"]}><AppProviders><App /></AppProviders></MemoryRouter>);

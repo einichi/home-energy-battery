@@ -30,11 +30,12 @@ export async function sendJson<T>(url: string, method: "POST" | "PATCH" | "DELET
   });
   const payload = await response.json().catch(() => null) as (T & {
     error?: string;
+    reason?: string;
     commandId?: string;
     commandState?: string;
   }) | null;
   if (!response.ok) {
-    const error = new ApiError(payload?.error ?? `Request failed with HTTP ${response.status}`, response.status) as ApiError & {
+    const error = new ApiError(payload?.error ?? payload?.reason ?? `Request failed with HTTP ${response.status}`, response.status) as ApiError & {
       commandId?: string;
       commandState?: string;
     };

@@ -203,6 +203,7 @@
     "Waiting for the first Open-Meteo solar forecast.": "Open-Meteoから最初の太陽光発電予報を取得するまで待機しています。",
     "lastForecastAttempt": "前回の予報取得試行 {time}",
     "lastSuccessfulForecast": "最後に取得した予報 {time}",
+    "forecastAvailableThrough": "予報の有効範囲: {{time}} まで",
     "forecastSource": "予報の出典",
     "openMeteoJma": "Open-Meteo JMA",
     "openMeteoPreviousRuns": "Open-Meteo Previous Runs",

@@ -4,6 +4,8 @@ import type { AdaptiveChargingState } from "./adaptive-state.js";
 import type { AutomationRule } from "./automation-rules.js";
 import type { SolarForecast } from "./solar-forecast.js";
 
+import { adaptiveForecastCoverage } from "./adaptive-forecast-coverage.js";
+
 const SOLAR_FORECAST_MAX_AGE_MS = 6 * 60 * 60_000;
 
 export interface AdaptiveChargingAvailability {
@@ -54,13 +56,15 @@ export function forecastIsFresh(
 }
 
 export function cachedForecastIsUsable(
-  state: { forecast: Pick<SolarForecast, "fetchedAt"> | null; lastForecastError?: Record<string, unknown> | null },
-  now = new Date(),
+  state: { forecast: Pick<SolarForecast, "fetchedAt" | "hours" | "days"> | null; lastForecastError?: Record<string, unknown> | null },
+  now: Date,
+  config: ApplicationConfig,
 ): boolean {
   const error = state.lastForecastError;
   const incompatible = error?.kind === "incompatible"
     || (!error?.kind && /timezone|coordinate|configuration/i.test(String(error?.error ?? "")));
-  return forecastIsFresh(state.forecast, now) && !incompatible;
+  return forecastIsFresh(state.forecast, now) && !incompatible
+    && adaptiveForecastCoverage(config, state.forecast, now).available;
 }
 
 export function describeSolarForecastError(error: unknown): string | null {
@@ -84,8 +88,9 @@ export function adaptiveChargingPlanningBlock(
   if (!availability.available) {
     return { kind: "configuration", title: "Charging setup needs attention", reason: availability.reason ?? "Charging setup is incomplete." } as const;
   }
-  if (!cachedForecastIsUsable(state, now)) {
+  if (!cachedForecastIsUsable(state, now, config)) {
     const reason = describeSolarForecastError(state.lastForecastError?.error)
+      ?? (forecastIsFresh(state.forecast, now) ? adaptiveForecastCoverage(config, state.forecast, now).reason : null)
       ?? (state.forecast ? "The last solar forecast has expired." : "Waiting for the first Open-Meteo solar forecast.");
     return { kind: "forecast", title: "Waiting for solar forecast", reason } as const;
   }

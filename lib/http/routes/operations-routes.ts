@@ -137,7 +137,7 @@ export function createOperationsRouteHandler(dependencies: OperationsRouteDepend
         if (state.pausedUntil && new Date(state.pausedUntil).getTime() > evaluatedAt.getTime()) {
           return json(res, 409, adaptiveChargingView(currentConfig, state, rules));
         }
-        if (!adaptiveChargingAvailability(currentConfig, rules).available || !cachedForecastIsUsable(state, evaluatedAt)) {
+        if (!adaptiveChargingAvailability(currentConfig, rules).available || !cachedForecastIsUsable(state, evaluatedAt, currentConfig)) {
           return json(res, 503, adaptiveChargingView(currentConfig, state, rules));
         }
         const awayPeriods = listAwayPeriods(true, evaluatedAt.getTime());

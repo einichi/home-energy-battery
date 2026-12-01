@@ -82,6 +82,14 @@ export function adaptiveChargingPlanRefreshDecision(state: StateLike, config: Co
       eventKey: scheduledEvent.eventKey ?? `forecast:${forecastFetchedAt}`,
     };
   }
+  const coverageEnd = state.forecast?.hours?.at(-1)?.timestamp;
+  if ((coverageEnd && state.plan.forecastLastHour && Date.parse(coverageEnd) !== Date.parse(state.plan.forecastLastHour))
+    || (state.plan.horizonEnd && Date.parse(state.plan.horizonEnd) <= now.getTime())) {
+    return {
+      ...scheduledEvent, refresh: true, trigger: "forecast coverage changed",
+      eventKey: `coverage:${coverageEnd ?? "none"}:${state.plan.horizonEnd ?? "none"}`,
+    };
+  }
   const effectiveEvent = adaptiveChargingSolarReplanEvent(state, scheduledEvent, now) ?? scheduledEvent;
   if (effectiveEvent.eventKey) {
     if (state.lastPlanEventKey !== effectiveEvent.eventKey) {

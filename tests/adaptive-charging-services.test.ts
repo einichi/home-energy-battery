@@ -14,6 +14,15 @@ const now = new Date(2026, 6, 11, 23, 15, 0, 0);
 const windowEnd = new Date(2026, 6, 12, 1, 0, 0, 0);
 const slotStart = new Date(2026, 6, 12, 0, 30, 0, 0);
 const forecastFetchedAt = new Date(now.getTime() - 60_000).toISOString();
+const forecastStart = new Date(now); forecastStart.setHours(0, 0, 0, 0);
+const forecast = {
+  fetchedAt: forecastFetchedAt, timezone: "Asia/Tokyo", utcOffsetSeconds: 32_400, latitude: 35, longitude: 139,
+  hours: Array.from({ length: 72 }, (_, index) => ({ timestamp: new Date(forecastStart.getTime() + index * 3_600_000).toISOString(), tiltedIrradianceWm2: 0 })),
+  days: Array.from({ length: 3 }, (_, offset) => {
+    const date = new Date(forecastStart); date.setDate(date.getDate() + offset); date.setHours(18);
+    return { date: date.toISOString().slice(0, 10), sunrise: null, sunset: date.toISOString() };
+  }),
+};
 const config = cleanConfig({
   solarEnabled: true,
   smartCosmoEnabled: true,
@@ -55,7 +64,7 @@ const plan = {
   }],
 };
 const state = cleanAdaptiveChargingState({
-  forecast: { fetchedAt: forecastFetchedAt },
+  forecast,
   plan,
   lastPlanEventKey: adaptiveChargingScheduledEvent(config, now).eventKey,
   lastAwayStateKey: "home",
@@ -200,7 +209,7 @@ assert.deepEqual(actions, [{ action: "set-mode", payload: { mode: "standby" } }]
 assert.equal(state.lastResult?.skipped, "solar-window discharge budget reached; holding standby until planned charging is due");
 
 const blockedState = cleanAdaptiveChargingState({
-  forecast: { fetchedAt: forecastFetchedAt },
+  forecast,
   plan,
   lastPlanEventKey: adaptiveChargingScheduledEvent(config, slotStart).eventKey,
   lastAwayStateKey: "home",
@@ -251,7 +260,7 @@ assert.equal(blockedState.activeWindowExecution?.guardInterruptedMs, 10_000);
 assert.equal(blockedState.activeWindowExecution?.initialGuardBlockedMs, 10_000);
 
 Object.assign(blockedState, cleanAdaptiveChargingState({
-  forecast: { fetchedAt: forecastFetchedAt },
+  forecast,
   plan,
   owner: "adaptiveCharging",
   activeSlot: plan.slots[0],
@@ -275,7 +284,7 @@ assert.equal(blockedState.breakerRecovery?.consecutiveSafeChecks, 0);
 assert.deepEqual(sentStandbyModes, [], "Adaptive Charging defers to an enabled guard");
 
 Object.assign(blockedState, cleanAdaptiveChargingState({
-  forecast: { fetchedAt: forecastFetchedAt },
+  forecast,
   plan,
   owner: "adaptiveCharging",
   activeSlot: plan.slots[0],
@@ -301,7 +310,7 @@ const preflightRule = cleanAutomationRule({
   conditions: { source, breakerVoltage: 100, breakerAmps: 40, reserveAmps: 5 },
 });
 const preflightState = cleanAdaptiveChargingState({
-  forecast: { fetchedAt: forecastFetchedAt },
+  forecast,
   plan,
   batteryLearning: {
     power: { source: "learned", activeWatts: 500 },
@@ -429,5 +438,17 @@ assert.equal(forecastBlockedStrategy.nextAction?.action, undefined, "an old slot
 strategyConfig = cleanConfig({ ...config, adaptiveCharging: { ...config.adaptiveCharging, enabled: false } });
 const scheduledStrategy = await strategyView(now);
 assert.equal(scheduledStrategy.nextSchedule?.id, schedule.id, "the next schedule should return when Adaptive Charging is disabled");
+
+// Coverage can disappear while an old plan still contains an active charge.
+Object.assign(state, cleanAdaptiveChargingState({
+  forecast: { ...forecast, hours: forecast.hours.slice(0, 25) },
+  plan, owner: "adaptiveCharging", activeSlot: plan.slots[0], lastAwayStateKey: "home",
+}));
+actions.length = 0;
+status.energy.battery.operation_mode.value = "charging";
+await evaluator(config, status, [guardRule], now);
+assert.deepEqual(actions, [{ action: "set-mode", payload: { mode: "standby" } }], "insufficient coverage must stop charging despite the previous plan");
+assert.match(String(state.lastResult?.skipped), /planning requires coverage through/);
+assert.equal(state.standbyHoldUntil, windowEnd.toISOString());
 
 console.log("adaptive charging service tests passed");

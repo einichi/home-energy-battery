@@ -2,7 +2,7 @@ import { effectiveBatteryLearningModel } from "./battery-learning.js";
 import { buildFuelCellGenerationModel, predictAwayDemand, predictBranchDemand } from "./demand-forecast.js";
 import { finiteNumberOrNull } from "./numbers.js";
 import { applySolarForecastBias, forecastHourForInterval, learnedSolarFactor, nextPlanningBoundary, planningSunsetWithDiscountedWindow, solarCalibrationFactor, solarPowerFromIrradiance, temperatureByDayFromWeather } from "./solar-forecast.js";
-import { discountedBandOccurrence, discountedHorizonEndMs, explicitDiscountedBand } from "./tariffs.js";
+import { discountedBandOccurrence, discountedBandOccurrences, discountedHorizonEndMs, explicitDiscountedBand } from "./tariffs.js";
 import { AWAY_RETURN_BUFFER_MS, halfHourIndex, isAwayAt, localDayKey, MILLISECONDS_PER_DAY } from "./time.js";
 import { latestFiniteSocPercent, planningHorizon } from "./adaptive-plan-utils.js";
 import { adaptiveChargingBaseAvailability, forecastIsFresh } from "./adaptive-availability.js";
@@ -23,6 +23,8 @@ export {
   adaptiveChargingBaseAvailability,
   forecastIsFresh,
 } from "./adaptive-availability.js";
+
+import { adaptiveForecastCoverage } from "./adaptive-forecast-coverage.js";
 
 const LOOK_AHEAD_MS = 30 * 60 * 60_000;
 
@@ -47,18 +49,27 @@ export function buildAdaptiveChargingPlan({
   if (!forecastIsFresh(state.forecast, now)) return unavailable("solar forecast is stale or unavailable");
   const forecast = state.forecast;
   if (!forecast) return unavailable("solar forecast is stale or unavailable");
+  const coverage = adaptiveForecastCoverage(config, forecast, now);
+  if (!coverage.available) return unavailable(coverage.reason);
   const sunset = planningSunsetWithDiscountedWindow(config, forecast, now);
   if (!sunset) return unavailable("no discounted window is available before the forecast horizon ends");
   // Plan ahead of the sunset so the optimizer can defer to a cheaper window on
   // the next day, but never past the last forecast hour and never shorter than
   // the sunset's spanning discounted window.
   const lastForecastHourMs = new Date(forecast.hours.at(-1)?.timestamp ?? "").getTime();
-  const { endMs: horizonEndMs, truncated: horizonTruncated } = planningHorizon(
+  const { endMs: coveredEndMs, truncated: horizonTruncated } = planningHorizon(
     now.getTime(),
     lastForecastHourMs,
-    discountedHorizonEndMs(config, sunset.timestamp),
+    Math.max(discountedHorizonEndMs(config, sunset.timestamp), Date.parse(coverage.requiredThrough!)),
     LOOK_AHEAD_MS,
   );
+  // For a limited forecast, stop at a recharge opportunity rather than model
+  // a final charging window whose following demand is unknown.
+  const horizonEndMs = horizonTruncated
+    ? discountedBandOccurrences(config, now, 72 * 3_600_000)
+      .map((window) => Date.parse(window.start))
+      .filter((start) => start >= Date.parse(coverage.requiredThrough!) && start <= coveredEndMs).at(-1)!
+    : coveredEndMs;
   const historicalWeather = state.historicalWeather ?? [];
   const temperatures = temperatureByDayFromWeather([...historicalWeather, ...forecast.hours]);
   const soc = latestFiniteSocPercent(samples);

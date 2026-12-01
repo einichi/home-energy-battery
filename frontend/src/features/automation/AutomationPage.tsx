@@ -601,11 +601,12 @@ export function AutomationPage() {
             {adaptive?.forecast && <small>
               {t("forecastSource")} <a href="https://open-meteo.com/en/licence">{t(adaptive.forecast.source === "previous-runs" ? "openMeteoPreviousRuns" : "openMeteoJma")}</a>
             </small>}
+            {adaptive?.forecast?.coverage?.availableThrough ? <small>{t("forecastAvailableThrough", { time: formatDateTime(adaptive.forecast.coverage.availableThrough) })}</small> : null}
             {forecastBlocked && adaptive.lastForecastError?.at ? <small>{t("lastForecastAttempt", { time: formatDateTime(adaptive.lastForecastError.at) })}</small> : null}
             {forecastBlocked && adaptive.forecast?.fetchedAt ? <small>{t("lastSuccessfulForecast", { time: formatDateTime(adaptive.forecast.fetchedAt) })}</small> : null}
             {adaptive?.available && adaptive.lastForecastError && adaptive.warning && next.reason !== adaptive.warning ? <small>{formatDateTimesInText(adaptive.warning)}</small> : null}
             {activePlan?.targetSunset ? <small>{t("planHorizon")} {formatDateTime(activePlan.targetSunset)}</small> : null}
-            {activePlan?.horizonTruncated ? <small className="plan-horizon-warning" role="status">{t("solarForecastEndsBeforeThePlanningLookAheadThePlanEndsAt")} {formatDateTime(activePlan.forecastLastHour ?? activePlan.horizonEnd ?? null)}</small> : null}
+            {activePlan?.horizonTruncated ? <small className="plan-horizon-warning" role="status">{t("solarForecastEndsBeforeThePlanningLookAheadThePlanEndsAt")} {formatDateTime(activePlan.horizonEnd ?? activePlan.forecastLastHour ?? null)}</small> : null}
           </article>
         </section>
 

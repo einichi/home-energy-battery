@@ -107,9 +107,9 @@ await forecastService.refresh(config, { now, fetchImpl: failure });
 await forecastService.refresh(config, { now, fetchImpl: failure });
 const failed = await stateService.read();
 assert.equal(failed.lastForecastError?.retryCount, 2, "retry count survives persistence");
-assert.equal(cachedForecastIsUsable(failed, now), true, "provider error text is not an incompatibility classifier");
-assert.equal(cachedForecastIsUsable({ ...failed, lastForecastError: { kind: "incompatible" } }, now), false);
-assert.equal(cachedForecastIsUsable(failed, new Date(now.getTime() + 7 * 3_600_000)), false);
+assert.equal(cachedForecastIsUsable(failed, now, config), true, "provider error text is not an incompatibility classifier");
+assert.equal(cachedForecastIsUsable({ ...failed, lastForecastError: { kind: "incompatible" } }, now, config), false);
+assert.equal(cachedForecastIsUsable(failed, new Date(now.getTime() + 7 * 3_600_000), config), false);
 const forecastRequests: URL[] = [];
 const recovered = await forecastService.refresh(config, { now, fetchImpl: async (input) => {
   const url = new URL(String(input));
@@ -129,13 +129,67 @@ assert.equal(recovered.forecast?.source, "previous-runs");
 assert.equal(recovered.forecast?.hours[12].tiltedIrradianceWm2, 700);
 assert.equal(recovered.lastForecastError, null);
 
+const partialIrradiance = [...liveForecast.hourly.global_tilted_irradiance.slice(0, 40), ...Array<null>(8).fill(null)];
+const partialForecast = { ...liveForecast, hourly: { ...liveForecast.hourly, global_tilted_irradiance: partialIrradiance } };
+const completeForecastRequests: string[] = [];
+const shortened = await forecastService.refresh(config, { now, fetchImpl: async (input) => {
+  completeForecastRequests.push(new URL(String(input)).hostname);
+  return Response.json(partialForecast);
+} });
+assert.equal(shortened.lastForecastError, null, "missing values beyond the model horizon must not discard its valid forecast");
+assert.equal(shortened.forecast?.source, "jma");
+assert.equal(shortened.forecast?.hours.length, 40);
+assert.equal(shortened.forecast?.hours.at(-1)?.timestamp, liveForecast.hourly.time[39]);
+assert.deepEqual(completeForecastRequests, ["api.open-meteo.com"], "a valid shorter primary forecast does not need the fallback");
+const shortenedFallback = await forecastService.refresh(config, { now, fetchImpl: async (input) => {
+  if (new URL(String(input)).hostname === "api.open-meteo.com") return new Response(null, { status: 503 });
+  return Response.json({ ...liveForecast, hourly: {
+    time: liveForecast.hourly.time,
+    global_tilted_irradiance_previous_day0: partialIrradiance,
+  } });
+} });
+assert.equal(shortenedFallback.lastForecastError, null);
+assert.equal(shortenedFallback.forecast?.source, "previous-runs");
+assert.equal(shortenedFallback.forecast?.hours.length, 40);
+
+const gappedIrradiance = [...partialIrradiance];
+gappedIrradiance[12] = null;
+const gapped = await forecastService.refresh(config, { now, fetchImpl: async () =>
+  Response.json({ ...partialForecast, hourly: { ...partialForecast.hourly, global_tilted_irradiance: gappedIrradiance } }) });
+assert.match(String(gapped.lastForecastError?.error), /invalid solar irradiance reading at/);
+assert.deepEqual(gapped.forecast, shortenedFallback.forecast, "a gap inside the forecast must retain the previous valid forecast");
+
+const missingForecast = await forecastService.refresh(config, { now, fetchImpl: async () =>
+  Response.json({ ...partialForecast, hourly: { ...partialForecast.hourly, global_tilted_irradiance: Array<null>(48).fill(null) } }) });
+assert.match(String(missingForecast.lastForecastError?.error), /coverage does not extend beyond the current time/);
+assert.deepEqual(missingForecast.forecast, shortenedFallback.forecast, "an entirely missing forecast must never replace valid data");
+const tooShort = await forecastService.refresh(config, { now, fetchImpl: async () =>
+  Response.json({ ...partialForecast, hourly: {
+    time: liveForecast.hourly.time.slice(0, 10),
+    global_tilted_irradiance: liveForecast.hourly.global_tilted_irradiance.slice(0, 10),
+  } }) });
+assert.match(String(tooShort.lastForecastError?.error), /no upcoming sunset within the solar forecast/);
+
 const rejected = await forecastService.refresh(config, { now, fetchImpl: async (input) => {
   if (new URL(String(input)).hostname === "api.open-meteo.com") return new Response(null, { status: 503 });
   return Response.json({ ...liveForecast, hourly: { time: liveForecast.hourly.time } });
 } });
 assert.match(String(rejected.lastForecastError?.error), /JMA forecast failed \(Open-Meteo returned HTTP 503\).*Previous Runs failed \(Open-Meteo returned incomplete hourly solar forecast data\)/);
 assert.equal(rejected.forecast?.source, "previous-runs");
-assert.equal(cachedForecastIsUsable(rejected, now), true);
+assert.equal(cachedForecastIsUsable(rejected, now, config), true);
+
+const insufficientForecast = { ...liveForecast, hourly: { ...liveForecast.hourly,
+  global_tilted_irradiance: [...liveForecast.hourly.global_tilted_irradiance.slice(0, 20), ...Array<null>(28).fill(null)],
+} };
+const priorUsableForecast = (await stateService.read()).forecast;
+const insufficientRequests: string[] = [];
+const insufficient = await forecastService.refresh(config, { now, fetchImpl: async (input) => {
+  insufficientRequests.push(new URL(String(input)).hostname);
+  return Response.json(insufficientForecast);
+} });
+assert.deepEqual(insufficientRequests, ["api.open-meteo.com", "previous-runs-api.open-meteo.com"]);
+assert.match(String(insufficient.lastForecastError?.error), /planning requires coverage through/);
+assert.deepEqual(insufficient.forecast, priorUsableForecast, "insufficient new coverage must not replace a still-usable cached forecast");
 
 const rateLimitRequests: string[] = [];
 const rateLimitedFetch: typeof fetch = async (input) => {
@@ -257,7 +311,15 @@ assert.match(String(unsafe.reason), /unknown generation.*headroom/);
 
 let refreshAttempts = 0;
 const availabilityObservations: Array<Record<string, unknown>> = [];
-const orchestrationState = { ...await stateService.read(), forecast: { ...solarForecast,
+const currentStart = new Date(); currentStart.setHours(0, 0, 0, 0);
+const currentForecast = { ...solarForecast,
+  hours: solarForecast.hours.map((hour, index) => ({ ...hour, timestamp: new Date(currentStart.getTime() + index * 3_600_000).toISOString() })),
+  days: solarForecast.days.map((day, index) => {
+    const sunset = new Date(currentStart); sunset.setDate(sunset.getDate() + index); sunset.setHours(18);
+    return { ...day, date: localDayKey(sunset), sunset: sunset.toISOString() };
+  }),
+};
+const orchestrationState = { ...await stateService.read(), forecast: { ...currentForecast,
   fetchedAt: new Date(Date.now() - 4 * 3_600_000).toISOString() },
   lastForecastError: { at: new Date().toISOString(), error: "The connection to Open-Meteo timed out.", kind: "provider", retryCount: 3, retryAt: 0 },
 };
@@ -287,6 +349,18 @@ orchestrationState.forecast.fetchedAt = new Date(Date.now() - 7 * 3_600_000).toI
 await orchestrator.run();
 assert.equal(availabilityObservations[0]?.active, true, "an expired forecast still has its separate provider alert");
 assert.match(String((availabilityObservations[0]?.activeEvent as { message: string }).message), /current solar forecast\. The connection to Open-Meteo timed out\./);
+
+availabilityObservations.length = 0;
+orchestrationState.lastForecastError.error = "";
+orchestrationState.forecast.fetchedAt = new Date().toISOString();
+orchestrationState.forecast.hours = currentForecast.hours.filter((hour) => Date.parse(hour.timestamp) <= Date.now() + 3_600_000);
+await orchestrator.run();
+assert.equal(availabilityObservations[0]?.active, true, "limited coverage must trigger an outage observation even without an HTTP failure");
+assert.match(String((availabilityObservations[0]?.activeEvent as { message: string }).message), /solar forecast.*(coverage|planning requires)/i);
+availabilityObservations.length = 0;
+orchestrationState.forecast.hours = currentForecast.hours;
+await orchestrator.run();
+assert.equal(availabilityObservations.length, 0, "adequate coverage does not generate a forecast outage while device telemetry is missing");
 
 const expiredRevision = await stateService.read();
 for (let index = 0; index < 260; index += 1) await stateService.write(await stateService.read());

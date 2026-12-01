@@ -203,6 +203,7 @@
     "Waiting for the first Open-Meteo solar forecast.": "Waiting for the first Open-Meteo solar forecast.",
     "lastForecastAttempt": "Last forecast attempt {time}",
     "lastSuccessfulForecast": "Last successful forecast {time}",
+    "forecastAvailableThrough": "Forecast available through {{time}}",
     "forecastSource": "Forecast source",
     "openMeteoJma": "Open-Meteo JMA",
     "openMeteoPreviousRuns": "Open-Meteo Previous Runs",

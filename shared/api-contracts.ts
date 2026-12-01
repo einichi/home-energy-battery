@@ -328,7 +328,7 @@ export type AdaptiveChargingStatus = {
   pausedUntil?: string | null;
   owner?: string | null;
   activeSlot?: { start?: string; end?: string; windowEnd?: string; targetWh?: number; targetSocPercent?: number; label?: string } | null;
-  forecast?: { fetchedAt?: string | null; source?: "jma" | "previous-runs"; ageMs?: number | null; timezone?: string | null; stale?: boolean } | null;
+  forecast?: { fetchedAt?: string | null; source?: "jma" | "previous-runs"; ageMs?: number | null; timezone?: string | null; stale?: boolean; coverage?: { available: boolean; availableThrough: string | null; requiredThrough: string | null; reason: string | null } } | null;
   plan?: AdaptiveChargingPlan | null;
   away?: AwayPeriodsView;
   batteryModel?: {

@@ -55,6 +55,7 @@ import {
 import type { ApplicationConfig, RetentionConfig } from "./contracts/configuration.js";
 import type { HistorySample } from "./contracts/history.js";
 import type { AdaptiveChargingState, AdaptivePlan } from "./domain/adaptive-state.js";
+import { adaptiveForecastCoverage } from "./domain/adaptive-forecast-coverage.js";
 import { adaptiveChargingPlanningBlock, cachedForecastIsUsable, describeSolarForecastError } from "./domain/adaptive-availability.js";
 import type { AutomationRule } from "./domain/automation-rules.js";
 import { backupPreparationBlocksActions, backupPreparationView } from "./domain/operational-overrides.js";
@@ -482,7 +483,7 @@ function adaptiveChargingView(
     ? now.getTime() - new Date(state.forecast.fetchedAt).getTime()
     : null;
   const planningBlock = adaptiveChargingPlanningBlock(config, state, rules, now);
-  const cachedForecastUsable = cachedForecastIsUsable(state, now);
+  const cachedForecastUsable = cachedForecastIsUsable(state, now, config);
   const forecastError = describeSolarForecastError(state.lastForecastError?.error);
   return {
     enabled: config.adaptiveCharging?.enabled === true,
@@ -501,6 +502,7 @@ function adaptiveChargingView(
       ageMs: Number.isFinite(forecastAgeMs) ? Math.max(0, Number(forecastAgeMs)) : null,
       timezone: state.forecast.timezone,
       stale: !forecastIsFresh(state.forecast, now),
+      coverage: adaptiveForecastCoverage(config, state.forecast, now),
     } : null,
     solarForecastAccuracy,
     fuelCellForecastOutcomes: historyStore.isReady() ? historyStore.fuelCellForecastOutcomes(100, { canonical: true }) : [],

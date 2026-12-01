@@ -49,6 +49,7 @@ import {
 import { discountedBandOccurrence, explicitDiscountedBand } from "../domain/tariffs.js";
 import { numericMetric } from "../domain/telemetry.js";
 import { batteryOperationMode, chargingStartGuard } from "../domain/automation-rules.js";
+import { adaptiveForecastCoverage } from "../domain/adaptive-forecast-coverage.js";
 import { cachedForecastIsUsable } from "../domain/adaptive-availability.js";
 
 type AdaptiveOperations = ReturnType<typeof createAdaptiveChargingOperations>;
@@ -286,15 +287,17 @@ export function createAdaptiveChargingEvaluator(dependencies: AdaptiveChargingEv
     const refreshError = state.lastForecastError?.error ? String(state.lastForecastError.error) : null;
     // A transient provider failure does not invalidate a still-fresh cached
     // forecast. Timezone/configuration incompatibility remains a hard stop.
-    const forecastError = refreshError && !cachedForecastIsUsable(state, now)
+    const forecastError = refreshError && !cachedForecastIsUsable(state, now, config)
       ? refreshError
       : null;
-    if (!base.available || !guardSettings.valid || paused || !forecastIsFresh(state.forecast, now) || forecastError) {
+    const coverageError = adaptiveForecastCoverage(config, state.forecast, now).reason;
+    if (!base.available || !guardSettings.valid || paused || !forecastIsFresh(state.forecast, now) || forecastError || coverageError) {
       const unavailableReason = paused
         ? "Adaptive Charging is paused"
         : base.reason
           || (!guardSettings.valid ? "Charging Demand Guard settings are unavailable" : null)
           || forecastError
+          || coverageError
           || "Forecast is unavailable";
       if (!guardActive && state.owner === "adaptiveCharging") await releaseAdaptiveCharge(state, unavailableReason, now);
       if (shouldProtectDiscountedWindow && activeDiscountedWindow) {

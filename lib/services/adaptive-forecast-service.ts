@@ -11,6 +11,7 @@ import {
   type SolarForecast,
   type SolarForecastHour,
 } from "../domain/solar-forecast.js";
+import { adaptiveForecastCoverage } from "../domain/adaptive-forecast-coverage.js";
 import { localDayKey } from "../domain/time.js";
 import { asRecord, errorMessage } from "../domain/values.js";
 
@@ -104,7 +105,7 @@ function requestError(error: unknown, timedOut: boolean): ForecastError {
   return new ForecastError(errorMessage(error), "transient", undefined, error);
 }
 
-function parseLiveForecast(data: unknown, source: LiveForecastSource, timezone: string | null, now: Date): SolarForecast {
+function parseLiveForecast(data: unknown, source: LiveForecastSource, timezone: string | null, now: Date, config: ApplicationConfig): SolarForecast {
   const root = asRecord(data);
   const forecastTimezone = typeof root.timezone === "string" ? root.timezone : null;
   if (!forecastTimezone) throw new ForecastError("Open-Meteo did not return a forecast timezone.", "transient");
@@ -117,23 +118,36 @@ function parseLiveForecast(data: unknown, source: LiveForecastSource, timezone: 
       hourly[field] = hourly[`${field}_previous_day0`] ?? hourly[field];
     }
   }
-  const times = Array.isArray(hourly.time)
-    ? hourly.time.map((time: unknown) => typeof time === "string" ? Date.parse(time) : Number.NaN)
-    : [];
+  const hourlyTimes: unknown[] = Array.isArray(hourly.time) ? hourly.time : [];
+  const times = hourlyTimes.map((time: unknown) => typeof time === "string" ? Date.parse(time) : Number.NaN);
   const irradiance = hourly.global_tilted_irradiance;
-  const lastHour = times.at(-1) ?? Number.NaN;
-  const validHours = times.length > 1 && times[0] <= now.getTime() && lastHour > now.getTime()
+  const validHours = times.length > 1 && times[0] <= now.getTime()
     && times.every((time, index) => Number.isFinite(time) && (index === 0 || time - times[index - 1] === HOUR_MS));
-  if (!validHours || !Array.isArray(irradiance) || irradiance.length !== times.length
-      || !irradiance.every((value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0)) {
+  if (!validHours || !Array.isArray(irradiance) || irradiance.length !== times.length) {
     throw new ForecastError("Open-Meteo returned incomplete hourly solar forecast data.", "transient");
   }
-  const forecast = parseOpenMeteoForecast({ ...root, hourly }, now);
+  // A model run can end before the requested calendar days. Keep its complete
+  // prefix so the planner's existing horizon limit uses only available hours.
+  const usableHours = irradiance.findLastIndex((value: unknown) => value !== null) + 1;
+  const lastHour = times[usableHours - 1] ?? Number.NaN;
+  if (usableHours < 2 || lastHour <= now.getTime()) {
+    throw new ForecastError("Open-Meteo solar forecast coverage does not extend beyond the current time.", "transient");
+  }
+  const invalidHour = irradiance.slice(0, usableHours).findIndex((value: unknown) =>
+    typeof value !== "number" || !Number.isFinite(value) || value < 0);
+  if (invalidHour >= 0) {
+    throw new ForecastError(`Open-Meteo returned an invalid solar irradiance reading at ${String(hourlyTimes[invalidHour])}.`, "transient");
+  }
+  const usableHourly = Object.fromEntries(Object.entries(hourly).map(([field, values]) =>
+    [field, Array.isArray(values) ? values.slice(0, usableHours) : values]));
+  const forecast = parseOpenMeteoForecast({ ...root, hourly: usableHourly }, now);
   const hasUpcomingSunset = forecast.days.some((day) => {
     const sunset = Date.parse(day.sunset ?? "");
     return sunset > now.getTime() && sunset <= lastHour;
   });
   if (!hasUpcomingSunset) throw new ForecastError("Open-Meteo returned no upcoming sunset within the solar forecast.", "transient");
+  const coverage = adaptiveForecastCoverage(config, forecast, now);
+  if (!coverage.available) throw new ForecastError(coverage.reason!, "transient");
   return { ...forecast, source };
 }
 
@@ -199,14 +213,14 @@ export function createAdaptiveForecastService(dependencies: AdaptiveForecastDepe
     const deadline = performance.now() + REQUEST_BUDGET_MS;
     try {
       const primary = await fetchJson(openMeteoUrl(config, "jma", now), fetchImpl, now, PRIMARY_BUDGET_MS);
-      return parseLiveForecast(primary, "jma", dependencies.timezone, now);
+      return parseLiveForecast(primary, "jma", dependencies.timezone, now, config);
     } catch (primaryError: unknown) {
       if (!(primaryError instanceof ForecastError) || primaryError.kind !== "transient") throw primaryError;
       const remaining = Math.floor(deadline - performance.now());
       if (remaining <= 0) throw primaryError;
       try {
         const fallback = await fetchJson(openMeteoUrl(config, "previous-runs", now), fetchImpl, now, remaining);
-        return parseLiveForecast(fallback, "previous-runs", dependencies.timezone, now);
+        return parseLiveForecast(fallback, "previous-runs", dependencies.timezone, now, config);
       } catch (fallbackError: unknown) {
         throw new ForecastError(
           `JMA forecast failed (${primaryError.message.replace(/\.$/, "")}). Previous Runs failed (${errorMessage(fallbackError).replace(/\.$/, "")}).`,
