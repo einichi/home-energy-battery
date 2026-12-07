@@ -520,6 +520,7 @@ export function createAdaptiveChargingEvaluator(dependencies: AdaptiveChargingEv
       && soc !== null && Number.isFinite(soc)
       && soc >= Number(slot.targetSocPercent ?? config.adaptiveCharging.targetSocPercent);
     if (slot && state.owner !== "adaptiveCharging" && !solarHeadroomHoldActive && !slotTargetReached) {
+      const startingNewCharge = !state.interruptedCharge && !state.breakerRecovery;
       const startDecision = chargingStartGuard(
         status,
         config.batteryCapabilities.maximumChargeWatts,
@@ -537,6 +538,7 @@ export function createAdaptiveChargingEvaluator(dependencies: AdaptiveChargingEv
         state.lastResult = {
           ok: true,
           at: now.toISOString(),
+          ...(startingNewCharge && startDecision.projectedDemandW !== null ? { kind: "charging-start-demand-blocked" } : {}),
           skipped: startDecision.reason,
           ...startDecision,
         };
@@ -563,6 +565,7 @@ export function createAdaptiveChargingEvaluator(dependencies: AdaptiveChargingEv
         state.lastResult = {
           ok: true,
           at: now.toISOString(),
+          ...(startingNewCharge && headroom.gridImportW > headroom.thresholdW ? { kind: "charging-start-demand-blocked" } : {}),
           skipped: "live grid import leaves insufficient breaker headroom",
           ...headroom,
         };

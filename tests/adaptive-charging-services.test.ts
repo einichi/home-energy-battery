@@ -114,6 +114,7 @@ await evaluator(config, status, [guardRule], now);
 assert.deepEqual(actions, [{ action: "set-mode", payload: { mode: "standby" } }]);
 assert.equal(state.standbyHoldUntil, windowEnd.toISOString());
 assert.equal(state.lastResult?.skipped, "holding standby until planned discounted charging is due");
+assert.notEqual(state.lastResult?.kind, "charging-start-demand-blocked");
 state.pendingPlanReason = null;
 state.pendingPlanRequestId = null;
 state.pendingPlanRequestedAt = null;
@@ -368,6 +369,7 @@ const preflightStatus = {
 await preflightEvaluator(preflightConfig, preflightStatus, [preflightRule], slotStart);
 assert.equal(preflightChargeStarts, 0, "maximum-power preflight blocks despite learned headroom passing");
 assert.equal(preflightState.lastResult?.skipped, "Charging Demand Guard: projected charging demand reaches breaker reserve");
+assert.equal(preflightState.lastResult?.kind, "charging-start-demand-blocked");
 assert.deepEqual(preflightActions, [{ action: "set-mode", payload: { mode: "standby" } }]);
 preflightStatus.meter.branch_demand_power.value = 1_000;
 preflightStatus.meter.grid_import_power.value = 1_000;
@@ -389,6 +391,21 @@ assert.equal(preflightState.lastResult?.kind, "equipment-unavailable");
 assert.equal(preflightChargeStarts, 1, "a missing device prevents another charging start");
 await preflightEvaluator(preflightConfig, { ...preflightStatus, unavailableEquipment: [] }, [preflightRule], new Date(slotStart.getTime() + 10_000));
 assert.notEqual(preflightState.lastResult?.kind, "equipment-unavailable", "fresh equipment readings clear the equipment pause");
+
+Object.assign(preflightState, cleanAdaptiveChargingState({
+  forecast,
+  plan,
+  standbyHoldUntil: windowEnd.toISOString(),
+  lastPlanEventKey: adaptiveChargingScheduledEvent(preflightConfig, slotStart).eventKey,
+  lastAwayStateKey: "home",
+}));
+preflightStatus.meter.branch_demand_power.value = 1_400;
+preflightStatus.meter.grid_import_power.value = 1_400;
+await preflightEvaluator(preflightConfig, preflightStatus, [preflightRule], new Date(slotStart.getTime() + 15_000));
+assert.equal(preflightState.lastResult?.kind, "charging-start-demand-blocked");
+assert.equal(preflightState.lastResult?.thresholdW, 1_300, "the live start margin can block charging even below the projected breaker limit");
+await preflightEvaluator(preflightConfig, { ...preflightStatus, meter: { branch_demand_power: { value: 1_400 } } }, [preflightRule], new Date(slotStart.getTime() + 20_000));
+assert.notEqual(preflightState.lastResult?.kind, "charging-start-demand-blocked", "missing grid telemetry is not an overload");
 }
 
 const schedule: BatterySchedule = {
@@ -424,6 +441,30 @@ assert.equal(adaptiveStrategy.nextAction?.confidence, "calibrated", "the next ac
 strategyForecastLearned = false;
 const initialForecastStrategy = await strategyView(now);
 assert.equal(initialForecastStrategy.nextAction?.confidence, "initial", "the next action should remain initial until forecast history is calibrated");
+
+const duringSlot = new Date(slotStart.getTime() + 13 * 60_000);
+strategyState = cleanAdaptiveChargingState({ forecast, plan });
+assert.equal((await strategyView(now)).nextAction?.action, "charge", "a future slot retains its scheduled start");
+assert.equal((await strategyView(duringSlot)).nextAction?.action, "charging-window-open", "an elapsed start is no longer displayed as upcoming");
+strategyState = cleanAdaptiveChargingState({
+  forecast,
+  plan,
+  standbyHoldUntil: windowEnd.toISOString(),
+  activeWindowExecution: {
+    key: "current-window",
+    windowStart: plan.slots[0].windowStart,
+    windowEnd: windowEnd.toISOString(),
+    initialGuardWait: { since: slotStart.toISOString(), until: windowEnd.toISOString() },
+  },
+});
+const waitingStrategy = await strategyView(duringSlot);
+assert.equal(waitingStrategy.nextAction?.action, "wait-for-headroom");
+assert.equal(waitingStrategy.nextAction?.at, undefined);
+assert.equal(waitingStrategy.nextAction?.endAt, windowEnd.toISOString());
+assert.equal(waitingStrategy.description, waitingStrategy.nextAction?.reason);
+assert.notEqual((await strategyView(windowEnd)).nextAction?.action, "wait-for-headroom", "the wait expires with the slot");
+strategyState = cleanAdaptiveChargingState({ ...strategyState, owner: "adaptiveCharging", activeSlot: plan.slots[0] });
+assert.equal((await strategyView(duringSlot)).nextAction?.action, "continue-charging", "verified charging takes precedence over the wait");
 
 strategyState = cleanAdaptiveChargingState({
   forecast: { fetchedAt: new Date(now.getTime() - 7 * 3_600_000).toISOString() },

@@ -11,6 +11,7 @@ import {
   type AutomationStatus,
 } from "../domain/automation-rules.js";
 import type { ApplicationConfig } from "../contracts/configuration.js";
+import { GUARD_ACTIVATED_DEDUPE_KEY } from "../domain/notification-configuration.js";
 
 type ExecuteAction = (action: string, payload?: unknown) => Promise<unknown>;
 type AutomationRule = ReturnType<typeof cleanAutomationRule>;
@@ -93,7 +94,7 @@ export function createAutomationRuleEvaluator({
       appendAutomationLog(rule, `${reason}; operation mode was set to Standby`, now, trigger);
       if (overload) {
         await recordGuardTrigger(now);
-        notify({ type: "guardActivated", severity: "warning", title: "Charging Demand Guard activated", message: `${reason}. Operation mode was set to Standby.`, occurredAt: now.toISOString(), dedupeKey: "charging-demand-guard:active" });
+        notify({ type: "guardActivated", severity: "warning", title: "Charging Demand Guard activated", message: `${reason}. Operation mode was set to Standby.`, occurredAt: now.toISOString(), dedupeKey: GUARD_ACTIVATED_DEDUPE_KEY });
       }
       rule.lastResult = { ok: true, at: now.toISOString(), kind: trigger, operationMode, demandW, batteryChargingW, actualDemandWithChargingW, guardDemandW, breakerLimitW, result };
       return { changed: true, result: rule.lastResult };

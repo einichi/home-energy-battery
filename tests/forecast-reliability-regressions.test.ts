@@ -333,7 +333,9 @@ const orchestrator = createAutomationOrchestrator({
   evaluateAutomationRule: async () => ({ changed: false }), executeAction: async () => {},
   refreshAdaptiveChargingForecast: async () => { refreshAttempts += 1; return orchestrationState; },
   evaluateAdaptiveCharging: async () => orchestrationState,
-  notifications: { observeCondition: (condition) => availabilityObservations.push(condition), enqueue: () => {} }, warn: () => {},
+  notifications: { observeCondition: (condition) => {
+    if (condition.key === "adaptive-charging-availability") availabilityObservations.push(condition);
+  }, enqueue: () => {} }, warn: () => {},
 });
 await orchestrator.run(); await orchestrator.run();
 assert.equal(refreshAttempts, 0, "repeated automation ticks during backoff must not retry the provider");

@@ -21,6 +21,7 @@ import type {
   AwayPeriod,
   AwayPeriodsView,
   BacktestRunSummary,
+  BatteryStrategy,
   CommandReceipt,
 } from "../../api/contracts";
 import { updateConfig } from "../../api/queries";
@@ -86,7 +87,7 @@ function masterState(adaptive: AdaptiveChargingStatus | null, checks: Prerequisi
   return { label: "Running", tone: "positive", detail: "Automation is available and monitoring the active plan." };
 }
 
-function nextAction(adaptive: AdaptiveChargingStatus | null, checks: Prerequisite[]) {
+function nextAction(adaptive: AdaptiveChargingStatus | null, checks: Prerequisite[], liveAction: BatteryStrategy["nextAction"]) {
   if (!adaptive) return { title: "Reading the current plan", reason: "Waiting for automation status." };
   const firstMissing = checks.find((item) => !item.ready);
   if (firstMissing) return { title: `Complete ${firstMissing.label.toLowerCase()} setup`, reason: firstMissing.detail };
@@ -94,8 +95,10 @@ function nextAction(adaptive: AdaptiveChargingStatus | null, checks: Prerequisit
   if (adaptive.paused) return { title: adaptive.pausedUntil ? `Resume after ${formatDateTime(adaptive.pausedUntil)}` : "Resume Adaptive Charging", reason: formatDateTimesInText(adaptive.reason ?? "A manual or safety override currently owns battery operation.") };
   if (!adaptive.available) return adaptive.planningBlock ?? { title: "Waiting to plan charging", reason: formatDateTimesInText(adaptive.reason ?? "Automation cannot currently produce a safe plan.") };
   if (adaptive.owner === "adaptiveCharging" && adaptive.activeSlot) return { title: `Charge until ${formatTime(adaptive.activeSlot.end ?? adaptive.activeSlot.windowEnd)}`, reason: formatDateTimesInText(adaptive.plan?.reason ?? `The active discounted window is working toward ${formatPercent(adaptive.activeSlot.targetSocPercent)} state of charge.`) };
+  if (liveAction?.action === "wait-for-headroom" || liveAction?.action === "charging-window-open") return liveAction;
   const now = Date.now();
   const slot = adaptive.plan?.slots?.find((item) => new Date(item.end).getTime() > now);
+  if (slot && Date.parse(slot.start) <= now) return { title: "Charging window is open", reason: "Charging depends on current battery and grid conditions.", endAt: slot.end };
   if (slot) return { title: `Charge ${formatTime(slot.start)}–${formatTime(slot.end)}`, reason: `Planned during a discounted window${slot.targetSocPercent == null ? "." : ` to work toward ${formatPercent(slot.targetSocPercent)} state of charge.`}` };
   return { title: "No grid charging is currently planned", reason: formatDateTimesInText(adaptive.warning ?? adaptive.plan?.reason ?? "Forecast demand and local generation do not require a charging window yet.") };
 }
@@ -380,7 +383,7 @@ export function AutomationPage() {
   const protectionsHeadingRef = useRef<HTMLHeadingElement>(null);
   const checks = prerequisites(config);
   const state = masterState(adaptive, checks);
-  const next = nextAction(adaptive, checks);
+  const next = nextAction(adaptive, checks, status?.batteryStrategy?.nextAction);
   const forecastBlocked = adaptive?.planningBlock?.kind === "forecast";
   const activePlan = adaptive?.available ? adaptive.plan : null;
   const guard = demandGuard(rules);
@@ -566,6 +569,7 @@ export function AutomationPage() {
             <p className="eyebrow">{t("nextAction")}</p>
             <h2>{t(next.title)}</h2>
             <p>{formatDateTimesInText(t(next.reason))}</p>
+            {"endAt" in next && next.endAt ? <small>{t("chargingSlotEndsAt", { time: formatTime(next.endAt) })}</small> : null}
             {adaptive?.forecast && <small>
               {t("forecastSource")} <a href="https://open-meteo.com/en/licence">{t(adaptive.forecast.source === "previous-runs" ? "openMeteoPreviousRuns" : "openMeteoJma")}</a>
             </small>}

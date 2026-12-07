@@ -554,7 +554,7 @@ export function BatteryPage({ view = "status" }: { view?: "status" | "schedules"
       </section>
 
       <section className="panel strategy-panel">
-        <div><p className="eyebrow">{t("currentStrategy")}</p><h2>{strategy?.title ?? "Determining ownership"}</h2><p>{formatDateTimesInText(strategy?.description ?? "Waiting for current automation and override state.")}</p></div>
+        <div><p className="eyebrow">{t("currentStrategy")}</p><h2>{t(strategy?.title ?? "Determining ownership")}</h2><p>{formatDateTimesInText(t(strategy?.description ?? "Waiting for current automation and override state."))}</p></div>
         <div className="strategy-actions">
           {manualOverride?.active ? <strong>{manualOverride.until ? t("manualOverrideUntil", { time: formatDateTime(manualOverride.until) }) : t("manualOverrideUntilChanged")}</strong> : <span>{t("noManualOverride")}</span>}
           {canResumeAdaptive ? <button className="button primary" type="button" disabled={manualRefreshing || everydaySaving || resumeReview} onClick={() => { setResumeReview(true); setResumeResult(null); }}>{tAutomation("resumeAdaptiveCharging")}</button> : null}

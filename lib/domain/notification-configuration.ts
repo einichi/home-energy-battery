@@ -30,6 +30,8 @@ export interface NormalizedNotificationConfig {
   triggers: Record<string, NotificationTrigger>;
 }
 
+export const GUARD_ACTIVATED_DEDUPE_KEY = "charging-demand-guard:active";
+
 export const DEFAULT_NOTIFICATION_TRIGGERS: Record<string, NotificationTrigger> = {
   guardActivated: { enabled: true, cooldownMinutes: 15 },
   guardRestored: { enabled: true, cooldownMinutes: 5 },

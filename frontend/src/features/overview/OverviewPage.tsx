@@ -209,6 +209,7 @@ export function OverviewPage() {
           </div>
           <div className="overview-next-action-meta">
             {nextAction?.at ? <time dateTime={nextAction.at}>{formatDateTime(nextAction.at)}</time> : null}
+            {!nextAction?.at && nextAction?.endAt ? <time dateTime={nextAction.endAt}>{t("chargingSlotEndsAt", { time: formatTime(nextAction.endAt) })}</time> : null}
             {nextAction?.targetSocPercent != null ? <span>{t("targetValue", { value: formatPercent(nextAction.targetSocPercent) })}</span> : null}
             <Link className="text-link" to={nextAction?.href ?? "/automation"}>{t("openAutomation")}</Link>
           </div>

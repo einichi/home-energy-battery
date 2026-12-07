@@ -968,6 +968,30 @@ describe("React application shell", () => {
     expect(screen.queryByText(/2026-09-20T18:59:48.945Z/)).not.toBeInTheDocument();
   });
 
+  it.each(["/", "/automation"])("shows the breaker hold and slot end instead of the elapsed start on %s", async (path) => {
+    const start = new Date(Date.now() - 13 * 60_000).toISOString();
+    const endAt = new Date(Date.now() + 60 * 60_000).toISOString();
+    const fetchMock = mockApi("succeeded", true, {
+      owner: null, activeSlot: null,
+      plan: { ...adaptiveCharging.plan, slots: [{ start, end: endAt, targetWh: 2_717 }] },
+    });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => String(input).endsWith("/api/status")
+      ? { ok: true, status: 200, json: async () => ({ ...status, batteryStrategy: {
+        ...status.batteryStrategy,
+        nextAction: {
+          action: "wait-for-headroom", title: "Waiting for breaker headroom",
+          reason: "Charging can start once there is enough breaker headroom.", endAt, href: "/automation",
+        },
+      } }) } as Response
+      : originalFetch(input, init));
+    render(<MemoryRouter initialEntries={[path]}><AppProviders><App /></AppProviders></MemoryRouter>);
+
+    expect(await screen.findByRole("heading", { name: "Waiting for breaker headroom" })).toBeVisible();
+    expect(screen.getByText("Charging can start once there is enough breaker headroom.")).toBeVisible();
+    expect(screen.getByText(/Current charging slot ends at/)).toBeVisible();
+  });
+
   it("never exposes ISO timestamps embedded in status prose", async () => {
     const fetchMock = mockApi();
     const originalFetch = fetchMock.getMockImplementation()!;

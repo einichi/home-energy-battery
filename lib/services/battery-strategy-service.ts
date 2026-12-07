@@ -67,6 +67,25 @@ export function createBatteryStrategyService(dependencies: BatteryStrategyDepend
     const manualProfile = recentTerminal?.state === "succeeded" && recentTerminal.source === "manual" && recentTerminal.action === "vendor-profile";
     const scheduledCommand = recentTerminal?.state === "succeeded" && recentTerminal.source === "schedule";
     const forecastConfidence = dependencies.solarForecastAccuracy(now).learned ? "calibrated" : "initial";
+    const upcomingAdaptiveSlot = adaptive.plan?.slots
+      ?.filter((slot) => Date.parse(slot.end) > now.getTime())
+      .sort((left, right) => Date.parse(left.start) - Date.parse(right.start))[0] ?? null;
+    const openSlot = config.adaptiveCharging?.enabled && !planningBlock && !backup.active
+      && adaptive.owner !== "adaptiveCharging" && upcomingAdaptiveSlot && Date.parse(upcomingAdaptiveSlot.start) <= now.getTime()
+      ? upcomingAdaptiveSlot : null;
+    const waitingForHeadroom = Boolean(guard || adaptive.breakerRecovery
+      || Date.parse(adaptive.activeWindowExecution?.initialGuardWait?.until ?? "") > now.getTime());
+    const openSlotAction: BatteryStrategy["nextAction"] = openSlot ? {
+      action: waitingForHeadroom ? "wait-for-headroom" : "charging-window-open",
+      title: waitingForHeadroom ? "Waiting for breaker headroom" : "Charging window is open",
+      reason: waitingForHeadroom
+        ? "Charging can start once there is enough breaker headroom."
+        : "Charging depends on current battery and grid conditions.",
+      endAt: openSlot.end,
+      targetSocPercent: finiteNumberOrNull(openSlot.targetSocPercent),
+      confidence: forecastConfidence,
+      href: "/automation",
+    } : null;
 
     let strategy: Pick<BatteryStrategy, "kind" | "title" | "description">;
     if (backup.active) {
@@ -90,7 +109,7 @@ export function createBatteryStrategyService(dependencies: BatteryStrategyDepend
             : "The latest direct battery command remains in effect until changed by another command or automation.",
       };
     } else if (config.adaptiveCharging?.enabled) {
-      strategy = { kind: "adaptive-charging", title: "Adaptive Charging", description: planningBlock?.reason ?? adaptive.plan?.reason ?? "Waiting for the next planned charging window." };
+      strategy = { kind: "adaptive-charging", title: "Adaptive Charging", description: planningBlock?.reason ?? openSlotAction?.reason ?? adaptive.plan?.reason ?? "Waiting for the next planned charging window." };
     } else if (scheduledCommand) {
       strategy = { kind: "schedule", title: "Scheduled control", description: `The latest schedule applied ${recentTerminal.action}; that result remains in effect until another command or automation changes it.` };
     } else if (nextSchedule) {
@@ -98,9 +117,6 @@ export function createBatteryStrategyService(dependencies: BatteryStrategyDepend
     } else {
       strategy = { kind: "device-auto", title: "Device-managed operation", description: "No application automation currently owns the battery." };
     }
-    const upcomingAdaptiveSlot = adaptive.plan?.slots
-      ?.filter((slot) => new Date(slot.end).getTime() > now.getTime())
-      .sort((left, right) => new Date(left.start).getTime() - new Date(right.start).getTime())[0] ?? null;
     const nextAction: BatteryStrategy["nextAction"] = planningBlock
       ? { title: planningBlock.title, reason: planningBlock.reason, href: planningBlock.kind === "equipment" ? "/system/equipment" : "/automation" }
       : adaptive.owner === "adaptiveCharging" && adaptive.activeSlot
@@ -114,7 +130,7 @@ export function createBatteryStrategyService(dependencies: BatteryStrategyDepend
           confidence: forecastConfidence,
           href: "/automation",
         }
-      : config.adaptiveCharging?.enabled && upcomingAdaptiveSlot
+      : openSlotAction ?? (config.adaptiveCharging?.enabled && upcomingAdaptiveSlot
         ? {
             action: "charge",
             title: "Charge",
@@ -141,7 +157,7 @@ export function createBatteryStrategyService(dependencies: BatteryStrategyDepend
               targetSocPercent: null,
               confidence: config.adaptiveCharging?.enabled ? forecastConfidence : null,
               href: config.adaptiveCharging?.enabled ? "/automation" : "/battery/schedules",
-            };
+            });
     return {
       ...strategy,
       manualOverride: manualDirect || manualProfile || paused ? {

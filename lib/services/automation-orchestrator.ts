@@ -1,13 +1,14 @@
 import type { ApplicationConfig } from "../contracts/configuration.js";
 import type { AdaptiveChargingState } from "../domain/adaptive-state.js";
 import type { AutomationRule, AutomationStatus } from "../domain/automation-rules.js";
-import { automationDemandWatts, automationRuleLabel, automationRuleList } from "../domain/automation-rules.js";
+import { automationDemandWatts, automationRuleLabel, automationRuleList, formatWatts } from "../domain/automation-rules.js";
 import { adaptiveChargingConfiguredActive, adaptiveChargingShortfallMessage, adaptiveChargingWindowHasShortfall, shouldHoldGuardStandbyForAdaptiveCharging } from "../domain/adaptive-control.js";
 import { adaptiveChargingAvailability, adaptiveChargingBaseAvailability } from "../domain/adaptive-planning.js";
 import type { OperationalOverridesState } from "../domain/operational-overrides.js";
 import { cachedForecastIsUsable, describeSolarForecastError } from "../domain/adaptive-availability.js";
 import { adaptiveForecastCoverage, coverageRefreshDue } from "../domain/adaptive-forecast-coverage.js";
 import { numericMetric } from "../domain/telemetry.js";
+import { GUARD_ACTIVATED_DEDUPE_KEY } from "../domain/notification-configuration.js";
 import type { AutomationRuleCoordination } from "./automation-rule-evaluator.js";
 
 export interface AutomationRunContext {
@@ -76,6 +77,25 @@ export interface AutomationOrchestratorDependencies {
 }
 
 export function createAutomationOrchestrator(dependencies: AutomationOrchestratorDependencies) {
+  function observeChargingStartDemand(result: AdaptiveChargingState["lastResult"], evaluatedAt: Date): void {
+    const occurredAt = evaluatedAt.toISOString();
+    const blocked = result?.kind === "charging-start-demand-blocked" && result.at === occurredAt ? result : null;
+    dependencies.notifications.observeCondition({
+      key: "adaptive-charging:start-blocked-by-demand",
+      active: blocked !== null,
+      activeEvent: blocked ? {
+        type: "guardActivated",
+        severity: "warning",
+        title: "Charging Demand Guard blocked a planned start",
+        message: blocked.projectedDemandW != null
+          ? `Demand is ${formatWatts(blocked.demandW)}. Adding battery charging would bring it to ${formatWatts(blocked.projectedDemandW)}, at or above the ${formatWatts(blocked.breakerLimitW)} Demand Guard limit.`
+          : `Grid import is ${formatWatts(blocked.gridImportW)}, above the ${formatWatts(blocked.thresholdW)} threshold for starting battery charging.`,
+        occurredAt,
+        dedupeKey: GUARD_ACTIVATED_DEDUPE_KEY,
+      } : undefined,
+    });
+  }
+
   function observeAdaptiveCharging(config: ApplicationConfig, state: AdaptiveChargingState, telemetryInterrupted = false): void {
     if (!adaptiveChargingConfiguredActive(config)) return;
     const paused = state.pausedUntil && new Date(state.pausedUntil).getTime() > Date.now();
@@ -125,6 +145,7 @@ export function createAutomationOrchestrator(dependencies: AutomationOrchestrato
     const adaptiveChargingEnabled = adaptiveChargingRequested
       && (adaptiveChargingBaseAvailability(config).available || adaptiveStateBeforeStatus?.owner === "adaptiveCharging");
     context.enabledRules = [...enabledRules.map(automationRuleLabel), ...(adaptiveChargingEnabled ? ["Adaptive Charging"] : [])];
+    if (!adaptiveChargingEnabled) observeChargingStartDemand(null, startedAt);
     if (!enabledRules.length && !adaptiveChargingEnabled) {
       if (adaptiveChargingRequested) {
         const state = await dependencies.evaluateAdaptiveCharging(config, {}, rules, startedAt);
@@ -230,7 +251,9 @@ export function createAutomationOrchestrator(dependencies: AutomationOrchestrato
         || !Number.isFinite(automationDemandWatts(status, "branchDemandW"))
         || numericMetric(status.energy?.battery?.remaining_percent) === null
         || rules.some((rule) => rule.enabled && rule.state.awaitingRestore === true && rule.state.trigger === "demand-unavailable");
-      const nextState = await dependencies.evaluateAdaptiveCharging(config, status, rules, new Date());
+      const evaluatedAt = new Date();
+      const nextState = await dependencies.evaluateAdaptiveCharging(config, status, rules, evaluatedAt);
+      observeChargingStartDemand(nextState.lastResult, evaluatedAt);
       observeAdaptiveCharging(config, nextState, telemetryInterrupted
         || nextState.lastResult?.kind === "demand-recovery"
         || nextState.lastResult?.kind === "demand-standby-retry"

@@ -90,7 +90,9 @@ export const BatteryStrategySchema = v.object({
   })),
   nextSchedule: v.optional(v.nullable(v.object({ id: v.string(), name: v.string(), action: v.string(), at: v.string() }))),
   nextAction: v.optional(v.nullable(v.object({
-    action: v.optional(v.union([v.literal("charge"), v.literal("continue-charging")])),
+    action: v.optional(v.union([
+      v.literal("charge"), v.literal("continue-charging"), v.literal("wait-for-headroom"), v.literal("charging-window-open"),
+    ])),
     title: v.string(), reason: v.string(), at: optionalNullableString, endAt: optionalNullableString,
     targetSocPercent: optionalNullableNumber, confidence: optionalNullableString, href: v.string(),
   }))),
