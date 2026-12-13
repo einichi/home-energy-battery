@@ -10,6 +10,7 @@ import {
 } from "../domain/battery-learning.js";
 import { demandDayCoverage, type DemandDay } from "../domain/demand-forecast.js";
 import { halfHourIndex, localDayKey } from "../domain/time.js";
+import { finiteNumberOrNull } from "../domain/numbers.js";
 
 interface AdaptiveHistoryEvent {
   at: string;
@@ -202,10 +203,10 @@ export function createAdaptiveHistoryService(
     return { days: {} };
   }
 
-  function addDemandSample(index: DemandProfileIndex, sample: HistorySample): void {
-    const demand = Number(sample.intervalAveragePowerW?.branchDemandW ?? sample.branchDemandW);
+  function addDemandSample(index: DemandProfileIndex, sample: HistorySample): string | null {
+    const demand = finiteNumberOrNull(sample.intervalAveragePowerW?.branchDemandW ?? sample.branchDemandW);
     const time = new Date(sample.timestamp ?? "");
-    if (!Number.isFinite(demand) || Number.isNaN(time.getTime())) return;
+    if (demand === null || Number.isNaN(time.getTime())) return null;
     const key = localDayKey(time);
     const bucket = halfHourIndex(time);
     const day = index.days[key] ?? { weightedSums: Array(48).fill(0), coverageSeconds: Array(48).fill(0) };
@@ -215,13 +216,14 @@ export function createAdaptiveHistoryService(
         ?? sample.expectedIntervalSeconds
         ?? 0),
     ));
-    if (coverageSeconds <= 0) return;
+    if (!(coverageSeconds > 0)) return null;
     const availableSeconds = Math.max(0, 1800 - Number(day.coverageSeconds[bucket] ?? 0));
     const appliedSeconds = Math.min(coverageSeconds, availableSeconds);
-    if (appliedSeconds <= 0) return;
+    if (!(appliedSeconds > 0)) return null;
     day.weightedSums[bucket] = Number(day.weightedSums[bucket] ?? 0) + demand * appliedSeconds;
     day.coverageSeconds[bucket] = Number(day.coverageSeconds[bucket] ?? 0) + appliedSeconds;
     index.days[key] = day;
+    return key;
   }
 
   function demandProfileDays(index: DemandProfileIndex): DemandDay[] {
@@ -277,8 +279,8 @@ export function createAdaptiveHistoryService(
 
   function noteSample(sample: HistorySample): void {
     if (demandProfileCache && new Date(sample.timestamp ?? "").getTime() > demandProfileCache.loadedAt) {
-      addDemandSample(demandProfileCache.index, sample);
-      demandProfileCache.dirtyDays.add(localDayKey(String(sample.timestamp)));
+      const key = addDemandSample(demandProfileCache.index, sample);
+      if (key) demandProfileCache.dirtyDays.add(key);
     }
     if (!historyCache) return;
     const compact = historySample(sample);

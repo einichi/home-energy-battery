@@ -1,6 +1,9 @@
 import { ADAPTIVE_CHARGING_MIN_EXECUTABLE_CHARGE_WH, ControlConfig, SlotLike, PlanLike, StateLike } from "./shared.js";
 import type { AdaptiveChargeSlot } from "../adaptive-planning.js";
-import type { AdaptivePlan, InterruptedCharge } from "../adaptive-state.js";
+import type { AdaptivePlan, AdaptivePlanWindow, InterruptedCharge } from "../adaptive-state.js";
+import { discountedPlanStatus } from "../chronological-charging.js";
+import { reprojectAdaptiveChargingTimeline } from "../adaptive-timeline.js";
+import { finiteNumberOrNull } from "../numbers.js";
 
 export function adaptiveChargingConfiguredActive(config: ControlConfig): boolean {
   return config.adaptiveCharging?.enabled === true && config.solarEnabled !== false && config.rateMode !== "simple";
@@ -65,52 +68,92 @@ export function adaptiveChargingSlotsMatch(left: SlotLike | null | undefined, ri
   return leftIdentity !== null && leftIdentity === rightIdentity;
 }
 
-export function consumeCompletedAdaptiveChargingSlot<P extends PlanLike>(plan: P, completedSlot: SlotLike): P;
+function slotTargetWh(slot: SlotLike): number {
+  return Math.max(0, Math.round(Number(slot.targetWh) || 0));
+}
 
-export function consumeCompletedAdaptiveChargingSlot(plan: PlanLike | null, completedSlot: SlotLike | null): PlanLike | null;
+function plannedWindowWh(slots: SlotLike[], window: Partial<AdaptivePlanWindow>): number {
+  return slots.filter((slot) => Date.parse(slot.windowEnd ?? slot.end ?? "") === Date.parse(window.end ?? "")
+    && (!slot.windowStart || !window.start || Date.parse(slot.windowStart) === Date.parse(window.start)))
+    .reduce((sum, slot) => sum + slotTargetWh(slot), 0);
+}
 
-export function consumeCompletedAdaptiveChargingSlot(plan: PlanLike | null, completedSlot: SlotLike | null): PlanLike | null {
-  if (!plan || !completedSlot) return plan;
-  let removedWh = 0;
-  const slots = (plan.slots ?? []).filter((slot) => {
-    if (!adaptiveChargingSlotsMatch(slot, completedSlot)) return true;
-    removedWh += Math.max(0, Math.round(Number(slot.targetWh) || 0));
-    return false;
-  });
-  if (!removedWh) return plan;
-  const batteryModel = plan.batteryModel as { chargeToStoredRatio?: unknown } | undefined;
-  const chargeToStoredRatio = Math.min(
-    1.5,
-    Math.max(0.5, Number(batteryModel?.chargeToStoredRatio) || 1),
-  );
-  const removedStoredKwh = removedWh / 1000 * chargeToStoredRatio;
-  const completedWindowEnd = new Date(String(completedSlot.windowEnd ?? completedSlot.end ?? "")).getTime();
+function existingUnmetKwh(unmet?: number, requested?: number, planned?: number): number {
+  return Math.max(0, finiteNumberOrNull(unmet) ?? ((requested ?? 0) - (planned ?? 0)));
+}
+
+function updatePlanSlots(
+  plan: PlanLike,
+  slots: SlotLike[],
+  reductionIsUnmet: boolean,
+  observedSoc?: { atMs: number; percent: number },
+): PlanLike {
+  const previousSlots = plan.slots ?? [];
+  const previousChargeWh = previousSlots.reduce((sum, slot) => sum + slotTargetWh(slot), 0);
+  const plannedChargeWh = slots.reduce((sum, slot) => sum + slotTargetWh(slot), 0);
+  const plannedChargeKwh = plannedChargeWh / 1000;
+  const chargeToStoredRatio = Math.min(1.5, Math.max(0.5, Number(plan.batteryModel?.chargeToStoredRatio) || 1));
+  const unmetChargeKwh = existingUnmetKwh(plan.unmetChargeKwh, plan.requiredGridChargeKwh, plan.plannedChargeKwh)
+    + (reductionIsUnmet ? Math.max(0, previousChargeWh - plannedChargeWh) / 1000 : 0);
+  const requiredGridChargeKwh = plannedChargeKwh + unmetChargeKwh;
+  const timeline = plan.timeline?.length ? reprojectAdaptiveChargingTimeline(plan, slots, observedSoc) : plan.timeline;
+  const endingSoc = timeline?.at(-1)?.predictedEndSocPercent;
+  const sunsetMs = Date.parse(plan.targetSunset ?? "");
+  const sunsetSoc = timeline?.find((entry) => Date.parse(entry.start) <= sunsetMs
+    && sunsetMs < Date.parse(entry.end))?.predictedEndSocPercent;
+  const toStoredKwh = (soc: number) => soc / 100 * (plan.batteryModel?.capacityKwh ?? 0);
   return {
     ...plan,
+    ...(plan.available !== undefined ? discountedPlanStatus({ plannedChargeKwh, requiredGridChargeKwh, unmetChargeKwh }) : {}),
     slots,
-    plannedChargeKwh: Math.max(0, Number(plan.plannedChargeKwh || 0) - removedWh / 1000),
-    plannedStoredChargeKwh: Math.max(
-      0,
-      Number(plan.plannedStoredChargeKwh || 0) - removedStoredKwh,
-    ),
-    requiredGridChargeKwh: Math.max(
-      0,
-      Number(plan.requiredGridChargeKwh || 0) - removedWh / 1000,
-    ),
-    windows: (plan.windows ?? []).map((window) => (
-      new Date(String(window.end ?? "")).getTime() === completedWindowEnd
-        ? {
-          ...window,
-          plannedChargeKwh: Math.max(0, Number(window.plannedChargeKwh || 0) - removedWh / 1000),
-          plannedStoredChargeKwh: Math.max(
-            0,
-            Number(window.plannedStoredChargeKwh || 0) - removedStoredKwh,
-          ),
-          requestedChargeKwh: Math.max(0, Number(window.requestedChargeKwh || 0) - removedWh / 1000),
-        }
-        : window
-    )),
+    timeline,
+    plannedChargeKwh,
+    plannedStoredChargeKwh: plannedChargeKwh * chargeToStoredRatio,
+    requiredGridChargeKwh,
+    unmetChargeKwh,
+    unmetStoredChargeKwh: unmetChargeKwh * chargeToStoredRatio,
+    ...(endingSoc == null ? {} : { expectedEndStoredKwh: toStoredKwh(endingSoc) }),
+    ...(sunsetSoc == null ? {} : { expectedSunsetSocPercent: sunsetSoc }),
+    windows: plan.windows?.map((window) => {
+      const chargeWh = plannedWindowWh(slots, window);
+      const chargeKwh = chargeWh / 1000;
+      const unmetKwh = existingUnmetKwh(window.unmetChargeKwh, window.requestedChargeKwh, window.plannedChargeKwh)
+        + (reductionIsUnmet ? Math.max(0, plannedWindowWh(previousSlots, window) - chargeWh) / 1000 : 0);
+      const windowStartMs = Date.parse(window.planningStart ?? window.start ?? "");
+      const windowEndMs = Date.parse(window.planningEnd ?? window.end ?? "");
+      const startSoc = timeline?.find((entry) => Date.parse(entry.start) <= windowStartMs
+        && windowStartMs < Date.parse(entry.end))?.predictedStartSocPercent;
+      const endSoc = timeline?.find((entry) => Date.parse(entry.start) < windowEndMs
+        && windowEndMs <= Date.parse(entry.end))?.predictedEndSocPercent;
+      return {
+        ...window,
+        plannedChargeKwh: chargeKwh,
+        plannedStoredChargeKwh: chargeKwh * chargeToStoredRatio,
+        requestedChargeKwh: chargeKwh + unmetKwh,
+        unmetChargeKwh: unmetKwh,
+        unmetStoredChargeKwh: unmetKwh * chargeToStoredRatio,
+        ...(startSoc == null ? {} : { predictedStartSocPercent: startSoc, storedAtStartKwh: toStoredKwh(startSoc) }),
+        ...(endSoc == null ? {} : { predictedEndSocPercent: endSoc, predictedEndStoredKwh: toStoredKwh(endSoc) }),
+      };
+    }),
   };
+}
+
+export function consumeCompletedAdaptiveChargingSlot<P extends PlanLike>(plan: P, completedSlot: SlotLike, now?: Date, observedSocPercent?: number | null): P;
+
+export function consumeCompletedAdaptiveChargingSlot(plan: PlanLike | null, completedSlot: SlotLike | null, now?: Date, observedSocPercent?: number | null): PlanLike | null;
+
+export function consumeCompletedAdaptiveChargingSlot(
+  plan: PlanLike | null,
+  completedSlot: SlotLike | null,
+  now?: Date,
+  observedSocPercent?: number | null,
+): PlanLike | null {
+  if (!plan?.slots || !completedSlot) return plan;
+  const slots = plan.slots.filter((slot) => !adaptiveChargingSlotsMatch(slot, completedSlot));
+  if (slots.length === plan.slots.length) return plan;
+  const observedSoc = now && observedSocPercent != null ? { atMs: now.getTime(), percent: observedSocPercent } : undefined;
+  return updatePlanSlots(plan, slots, false, observedSoc);
 }
 
 export function preserveInterruptedAdaptiveCharge(state: StateLike, now: Date = new Date()): InterruptedCharge | null {
@@ -123,13 +166,22 @@ export function preserveInterruptedAdaptiveCharge(state: StateLike, now: Date = 
   );
   const remainingWh = Math.max(0, targetWh - deliveredWh);
   if (state.plan) {
-    state.plan = {
-      ...state.plan,
-      slots: (state.plan.slots ?? []).flatMap((slot) => {
-        if (!adaptiveChargingSlotsMatch(slot, activeSlot)) return [slot];
-        return remainingWh > 0 ? [{ ...slot, targetWh: remainingWh }] : [];
-      }),
-    };
+    let changed = false;
+    const slots = (state.plan.slots ?? []).flatMap((slot) => {
+      if (!adaptiveChargingSlotsMatch(slot, activeSlot)) return [slot];
+      const targetWh = Math.min(slotTargetWh(slot), remainingWh);
+      if (targetWh === slotTargetWh(slot)) return [slot];
+      changed = true;
+      const startMs = Math.max(Date.parse(slot.start ?? ""), now.getTime());
+      return targetWh > 0 && startMs < Date.parse(slot.end ?? "")
+        ? [{ ...slot, start: new Date(startMs).toISOString(), targetWh }]
+        : [];
+    });
+    if (changed) {
+      const soc = finiteNumberOrNull(state.activeChargeSession?.latestSocPercent);
+      const observedSoc = soc === null ? undefined : { atMs: now.getTime(), percent: soc };
+      state.plan = updatePlanSlots(state.plan, slots, false, observedSoc);
+    }
   }
   const interruption = remainingWh > 0 ? {
     slotId: activeSlot.slotId ?? null,
@@ -157,27 +209,34 @@ export function applyInterruptedChargeCap(plan: PlanLike | null, interruption: P
   }
   const remainingWh = Math.max(0, Math.round(Number(interruption.remainingWh) || 0));
   let matched = false;
+  let changed = false;
   const slots = (plan.slots ?? []).map((slot) => {
     const sameSlot = interruption.slotId && slot.slotId
       ? interruption.slotId === slot.slotId
       : new Date(String(slot.end ?? "")).getTime() === interruptedEnd;
     if (!sameSlot) return slot;
     matched = true;
-    const targetWh = Math.min(Math.max(0, Math.round(Number(slot.targetWh) || 0)), remainingWh);
-    if (!targetWh) return null;
+    const targetWh = Math.min(slotTargetWh(slot), remainingWh);
+    if (!targetWh) {
+      changed = true;
+      return null;
+    }
     const endMs = new Date(String(slot.end ?? "")).getTime();
     const maximumWatts = Number(slot.schedulingWatts ?? maximumChargeWatts);
     const durationMs = Number.isFinite(maximumWatts) && maximumWatts > 0
       ? targetWh / maximumWatts * 3_600_000
       : endMs - new Date(String(slot.start ?? "")).getTime();
+    const start = new Date(Math.max(Date.parse(slot.start ?? ""), endMs - durationMs)).toISOString();
+    if (targetWh === slotTargetWh(slot) && start === slot.start) return slot;
+    changed = true;
     return {
       ...slot,
-      start: new Date(Math.max(new Date(String(slot.start ?? "")).getTime(), endMs - durationMs)).toISOString(),
+      start,
       targetWh,
     };
   }).filter((slot): slot is SlotLike => slot !== null);
   return {
-    plan: matched ? { ...plan, slots } : plan,
+    plan: changed ? updatePlanSlots(plan, slots, true) : plan,
     interruption: matched ? { ...interruption, remainingWh } : null,
   };
 }

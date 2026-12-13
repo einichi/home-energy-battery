@@ -19,6 +19,7 @@ export interface AdaptiveTimelineSlot {
   netKwh: number;
   highSolarNetKwh?: number;
   band: (Pick<RateBand, "label" | "yenPerKwh"> & Partial<RateBand>) | null;
+  displayRate?: { label: string | null; yenPerKwh: number | null };
   rateWindowStartMs?: number | null;
   rateWindowEndMs?: number | null;
   chargeCapacityKwh: number;

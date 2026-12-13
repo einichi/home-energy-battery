@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 
 import { createAdaptiveHistoryService } from "../lib/services/adaptive-history-service.js";
 import type { HistorySample } from "../lib/contracts/history.js";
+import { aggregateDemandDays } from "../lib/domain/demand-forecast.js";
+import { halfHourIndex } from "../lib/domain/time.js";
 
 const now = new Date("2026-08-10T12:00:00.000Z");
 const source: HistorySample[] = [
@@ -56,4 +58,27 @@ incremental.noteSample({ timestamp: newSample.toISOString(), branchDemandW: 1_00
 const updatedDays = await incremental.readDemandProfileDays();
 assert.equal(updatedDays.length, 2);
 assert.equal(updatedDays[0], unchangedDay, "an incremental update must not reconstruct unrelated years of history");
+
+const atDiscount = new Date(yesterday); atDiscount.setHours(11, 0, 0, 0);
+const sampleAtDiscount = { timestamp: atDiscount.toISOString(), powerCoverageSeconds: { branchDemandW: 600 } };
+const demandSamples = [
+  { ...sampleAtDiscount, branchDemandW: null },
+  { ...sampleAtDiscount, branchDemandW: 0 },
+  { ...sampleAtDiscount, branchDemandW: 600 },
+];
+const daytimeBucket = halfHourIndex(atDiscount);
+const [demandDay] = aggregateDemandDays(demandSamples);
+assert.equal(demandDay?.coverageByBucket?.get(daytimeBucket), 1_200);
+assert.equal(demandDay?.values.get(daytimeBucket), 300, "measured zero still contributes coverage");
+const demandProfile = createAdaptiveHistoryService({
+  querySamples: () => demandSamples,
+  eventsBetween: () => [], isReady: () => false, batteryChargeCurveSamples: () => [], recordEvent: () => true,
+}, { cacheMs: 60_000, seasonalLookbackYears: 10 });
+const demandProfileDays = await demandProfile.readDemandProfileDays();
+assert.equal(demandProfileDays.length, 1);
+assert.deepEqual(demandProfileDays[0]?.coverageByBucket, demandDay?.coverageByBucket);
+assert.deepEqual(demandProfileDays[0]?.values, demandDay?.values);
+const tomorrow = new Date(Date.now() + 86_400_000);
+demandProfile.noteSample({ ...sampleAtDiscount, timestamp: tomorrow.toISOString(), branchDemandW: null });
+assert.equal((await demandProfile.readDemandProfileDays()).length, 1, "missing readings cannot create a cached day");
 console.log("adaptive history service tests passed");

@@ -82,12 +82,34 @@ export function discountedBandOccurrences(
   horizonMs = 48 * 60 * 60_000,
 ): DiscountedBandOccurrence[] {
   const discountedBands = config.rateBands.filter((band) => band.yenPerKwh < config.standardRateYenPerKwh);
+  return rateBandOccurrences(discountedBands, now, horizonMs);
+}
+
+export function rateBandBoundaries(config: TariffConfig, startMs: number, endMs: number): number[] {
+  const occurrences = rateBandOccurrences(config.rateBands, new Date(startMs), endMs - startMs);
+  const boundaries = new Set<number>();
+  for (const occurrence of occurrences) {
+    for (const boundary of [Date.parse(occurrence.start), Date.parse(occurrence.end)]) {
+      if (boundary <= startMs || boundary >= endMs || boundaries.has(boundary)) continue;
+      if (occurrence.band.yenPerKwh < config.standardRateYenPerKwh) {
+        boundaries.add(boundary);
+        continue;
+      }
+      const before = rateForTimestamp(config.rateBands, boundary - 1, config.standardRateYenPerKwh);
+      const after = rateForTimestamp(config.rateBands, boundary, config.standardRateYenPerKwh);
+      if (before.yenPerKwh !== after.yenPerKwh || before.label !== after.label) boundaries.add(boundary);
+    }
+  }
+  return [...boundaries].sort((left, right) => left - right);
+}
+
+function rateBandOccurrences(bands: RateBand[], now: Date, horizonMs: number): DiscountedBandOccurrence[] {
   const horizonEnd = now.getTime() + horizonMs;
   const occurrences: DiscountedBandOccurrence[] = [];
   for (let dayOffset = -1; dayOffset <= 3; dayOffset += 1) {
     const day = new Date(now);
     day.setDate(day.getDate() + dayOffset);
-    for (const band of discountedBands) {
+    for (const band of bands) {
       const occurrence = discountedBandOccurrenceForDay(band, day);
       if (!occurrence) continue;
       const startMs = new Date(occurrence.start).getTime();

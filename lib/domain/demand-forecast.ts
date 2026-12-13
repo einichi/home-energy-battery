@@ -147,9 +147,9 @@ export function aggregateDemandDays(
 ): DemandDay[] {
   const days = new Map<string, RawDemandDay>();
   for (const sample of samples) {
-    const demand = Number(sample.intervalAveragePowerW?.branchDemandW ?? sample.branchDemandW);
+    const demand = finiteNumberOrNull(sample.intervalAveragePowerW?.branchDemandW ?? sample.branchDemandW);
     const time = new Date(sample.timestamp);
-    if (!Number.isFinite(demand) || Number.isNaN(time.getTime())) continue;
+    if (demand === null || Number.isNaN(time.getTime())) continue;
     const away = isAwayAt(time.getTime(), awayPeriods);
     if ((occupancy === "away" && !away) || (occupancy === "home" && away)) continue;
     const key = localDayKey(time);
@@ -162,7 +162,7 @@ export function aggregateDemandDays(
         ?? sample.expectedIntervalSeconds
         ?? 0),
     ));
-    if (seconds <= 0) continue;
+    if (!(seconds > 0)) continue;
     const bucket = day.buckets.get(index) ?? { weightedSum: 0, coverageSeconds: 0 };
     // Only apply the coverage seconds still available in this bucket so the
     // weighted sum and the denominator stay consistent (no double-counting when

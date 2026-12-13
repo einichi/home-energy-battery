@@ -78,6 +78,14 @@ export interface PlanLike {
   plannedChargeKwh?: number;
   plannedStoredChargeKwh?: number;
   requiredGridChargeKwh?: number;
+  unmetChargeKwh?: number;
+  unmetStoredChargeKwh?: number;
+  currentSocPercent?: number;
+  dischargeLimitPercent?: number;
+  standbyWindowEnd?: string | null;
+  expectedEndStoredKwh?: number;
+  expectedSunsetSocPercent?: number | null;
+  targetSunset?: string;
   predictedSolarKwh?: number;
   predictedDemandKwh?: number;
   predictedFuelCellKwh?: number;
@@ -87,13 +95,7 @@ export interface PlanLike {
   fuelCellModel?: AdaptivePlan["fuelCellModel"];
   slots?: SlotLike[];
   windows?: WindowLike[];
-  timeline?: Array<{
-    start?: string;
-    end?: string;
-    solarW?: number;
-    fuelCellP20W?: number;
-    demandW?: number;
-  }>;
+  timeline?: AdaptivePlan["timeline"];
 }
 export interface StateLike {
   plan?: PlanLike | null;

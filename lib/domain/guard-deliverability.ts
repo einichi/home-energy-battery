@@ -93,7 +93,7 @@ export function guardDeliverabilityForWindow(
     if (outcome.socTargetReached === true || Number(outcome.interruptionCount) <= 0) return 1;
     const plannedWh = Math.max(1, Number(outcome.plannedWh));
     return Math.max(0, Math.min(1,
-      (Math.max(0, Number(outcome.deliveredWh) || 0) + Math.max(0, Number(outcome.estimatedDeliveryWh) || 0)) / plannedWh,
+      (Number(outcome.deliveredWh) || 0) / plannedWh,
     ));
   });
   const observedDeliveryRatio = percentile(ratios, 0.2) ?? 1;

@@ -62,6 +62,7 @@ export async function stopOrRefreshActiveCharge(
     || liveExportNeedsHeadroom
   )) {
     const completedSlot = state.activeSlot;
+    const observedSoc = soc ?? state.activeChargeSession?.latestSocPercent;
     let stopReason = "Planned charge target reached";
     if (activeExpired) {
       const activeWindowEndMs = new Date(completedSlot?.windowEnd ?? "").getTime();
@@ -117,8 +118,10 @@ export async function stopOrRefreshActiveCharge(
       state.lastResult = { ok: false, at: now.toISOString(), error: message, kind: "charge-stop-retry", reason: stopReason.toLowerCase() };
       return { state: await dependencies.writeState(state), stopped: true };
     }
+    if (activeExpired || activeEnergyTargetReached || activeSocTargetReached) {
+      if (state.plan && completedSlot) state.plan = consumeCompletedAdaptiveChargingSlot(state.plan, completedSlot, now, observedSoc);
+    }
     if (activeEnergyTargetReached || activeSocTargetReached) {
-      if (state.plan) state.plan = consumeCompletedAdaptiveChargingSlot(state.plan, completedSlot) as typeof state.plan;
       state.interruptedCharge = null;
       state.breakerRecovery = null;
     }

@@ -8,6 +8,12 @@ import { cleanAdaptiveChargingState } from "../lib/domain/adaptive-state.js";
 import { adaptiveChargingPlanRefreshDecision } from "../lib/domain/adaptive-control.js";
 import { cleanAutomationRule } from "../lib/domain/automation-rules.js";
 import { localDayKey } from "../lib/domain/time.js";
+import { planningSunsetWithDiscountedWindow } from "../lib/domain/solar-forecast.js";
+import { consumeCompletedAdaptiveChargingSlot, preserveInterruptedAdaptiveCharge } from "../lib/domain/adaptive-control.js";
+import { cleanBatteryLearningModel } from "../lib/domain/battery-learning.js";
+import { refreshAdaptivePlan } from "../lib/services/adaptive-plan-refresh.js";
+import type { AdaptivePlan } from "../lib/domain/adaptive-state.js";
+import type { AdaptiveTimelineViewEntry } from "../lib/domain/adaptive-planning-types.js";
 
 const now = new Date(2026, 11, 1, 1);
 const midnight = new Date(now); midnight.setHours(0, 0, 0, 0);
@@ -107,4 +113,142 @@ test("coverage changes and reaching the previous plan boundary request recalcula
   state.plan.forecastLastHour = state.forecast.hours.at(-1)!.timestamp;
   const expiredPlan = { ...state, plan: { ...state.plan, horizonEnd: now.toISOString() } };
   assert.equal(adaptiveChargingPlanRefreshDecision(expiredPlan, config, now).refresh, true);
+});
+
+const productionBands = [
+  { start: "11:00", end: "13:00", yenPerKwh: 12.6, label: "Day" },
+  { start: "01:00", end: "05:00", yenPerKwh: 14.6, label: "Night" },
+];
+const localAt = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute);
+const planningScenario = (at: Date, length: number, rateBands = productionBands) => ({
+  config: cleanConfig({ ...config, rateBands, standardRateYenPerKwh: 25.77,
+    settingCache: { discharge_limit: { lastKnown: { decoded: { percent: 20 } }, lastReadAt: at.toISOString() } } }),
+  state: { forecast: { ...forecast(length), fetchedAt: at.toISOString() } },
+  samples: [{ timestamp: at.toISOString(), stateOfChargePercent: 25 }],
+  historicalDemandDays: demandDays,
+  now: at,
+});
+
+test("the production tariff windows retain half-hour demand intervals and exact tariff transitions", () => {
+  const plan = buildAdaptiveChargingPlan(planningScenario(localAt(1, 0, 45), 60));
+  assert.ok("windows" in plan);
+  const expectedTransitions = [[1, 0, true], [5, 0, false], [11, 0, true], [13, 0, false]] as const;
+  for (const [hour, minute, discounted] of expectedTransitions) {
+    const start = localAt(1, hour, minute).toISOString();
+    const segment: AdaptiveTimelineViewEntry | undefined = plan.timeline.find((item) => item.start === start);
+    assert.equal(segment?.discounted, discounted);
+    assert.ok(plan.timeline.some((item) => item.end === start));
+  }
+  assert.ok(plan.timeline.some((item) => item.start === localAt(1, 13).toISOString()
+    && item.end === localAt(1, 13, 30).toISOString()));
+  assert.ok(plan.slots.length > 0);
+  assert.ok(plan.slots.every((slot) => Date.parse(slot.start) >= Date.parse(slot.windowStart!)
+    && Date.parse(slot.end) <= Date.parse(slot.windowEnd!)));
+});
+
+test("quarter-hour tariff boundaries split only their half-hour buckets", () => {
+  const rateBands = [
+    { ...productionBands[0]!, start: "11:15", end: "11:30" },
+    { ...productionBands[1]!, start: "01:15", end: "04:45" },
+  ];
+  const scenario = planningScenario(localAt(1, 11, 1), 60, rateBands);
+  const sunset = localAt(1, 11, 27).toISOString();
+  scenario.state.forecast.days[0] = { ...scenario.state.forecast.days[0]!, sunset };
+  assert.equal(planningSunsetWithDiscountedWindow(scenario.config, scenario.state.forecast, scenario.now)?.sunset, sunset);
+  const plan = buildAdaptiveChargingPlan(scenario);
+  assert.ok("windows" in plan);
+  for (const [day, hour, minute, discounted] of [[1, 11, 15, true], [1, 11, 30, false],
+    [2, 1, 15, true], [2, 4, 45, false]] as const) {
+    const start = localAt(day, hour, minute).toISOString();
+    assert.equal(plan.timeline.find((item) => item.start === start)?.discounted, discounted);
+    assert.ok(plan.timeline.some((item) => item.end === start));
+  }
+  assert.ok(plan.timeline.some((item) => item.start === localAt(1, 12).toISOString()
+    && item.end === localAt(1, 12, 30).toISOString()));
+  assert.ok(plan.slots.every((slot) => Date.parse(slot.start) >= Date.parse(slot.windowStart!)
+    && Date.parse(slot.end) <= Date.parse(slot.windowEnd!)));
+});
+
+test("the production tariff horizon includes complete windows with enough coverage for the demand they serve", () => {
+  const at = localAt(1, 6, 30); // The 30-hour look-ahead lands at 12:30 during the next day's discount.
+  const ample = buildAdaptiveChargingPlan(planningScenario(at, 60));
+  assert.ok("windows" in ample);
+  assert.equal(ample.horizonTruncated, false);
+  assert.equal(ample.horizonEnd, localAt(3, 1).toISOString());
+  const finalWindow = ample.windows.at(-1)!;
+  assert.equal(finalWindow.start, localAt(2, 11).toISOString());
+  assert.equal(finalWindow.planningEnd, finalWindow.end);
+
+  // An evening plan's nominal cutoff falls during the second following overnight window.
+  const overnight = buildAdaptiveChargingPlan(planningScenario(localAt(1, 22, 45), 60));
+  assert.ok("windows" in overnight);
+  assert.equal(overnight.horizonEnd, localAt(3, 11).toISOString());
+  assert.equal(overnight.windows.at(-1)?.start, localAt(3, 1).toISOString());
+  assert.equal(overnight.windows.at(-1)?.planningEnd, localAt(3, 5).toISOString());
+
+  for (const hours of [37, 40]) {
+    const limited = buildAdaptiveChargingPlan(planningScenario(at, hours));
+    assert.ok("windows" in limited);
+    assert.equal(limited.horizonTruncated, true);
+    assert.equal(limited.horizonEnd, localAt(2, 11).toISOString());
+    assert.equal(limited.windows.at(-1)?.end, localAt(2, 5).toISOString());
+    assert.ok(limited.windows.every((window) => window.planningEnd === window.end));
+    assert.ok(limited.slots.every((slot) => Date.parse(slot.end) <= Date.parse(limited.horizonEnd)));
+  }
+});
+
+function assertExecutableTotals(plan: AdaptivePlan) {
+  const executableWh = plan.slots.reduce((total, slot) => total + slot.targetWh, 0);
+  assert.equal(plan.plannedChargeKwh, executableWh / 1000);
+  assert.equal(plan.timeline?.reduce((total, item) => total + (item.plannedChargeWh ?? 0), 0), executableWh);
+  assert.equal(plan.requiredGridChargeKwh, plan.plannedChargeKwh + (plan.unmetChargeKwh ?? 0));
+  for (const window of plan.windows ?? []) {
+    assert.equal(window.plannedChargeKwh, plan.slots.filter((slot) => slot.windowStart === window.start && slot.windowEnd === window.end)
+      .reduce((total, slot) => total + slot.targetWh, 0) / 1000);
+    assert.equal(window.requestedChargeKwh, window.plannedChargeKwh + (window.unmetChargeKwh ?? 0));
+  }
+}
+
+test("production-tariff interruptions update the executable plan, timeline, and refresh snapshot", async () => {
+  const at = localAt(1, 11);
+  const scenario = planningScenario(at, 60);
+  const plan = buildAdaptiveChargingPlan(scenario);
+  assert.ok("windows" in plan);
+  const activeSlot = plan.slots[0]!;
+  assert.equal(activeSlot.windowStart, localAt(1, 11).toISOString());
+  const interruptionTime = new Date(Date.parse(activeSlot.start) + 2 * 60_000);
+  const state = cleanAdaptiveChargingState({ plan, activeSlot, activeChargedKwh: 0.1 });
+  const interruption = preserveInterruptedAdaptiveCharge(state, interruptionTime);
+  assert.equal(interruption?.remainingWh, activeSlot.targetWh - 100);
+  assertExecutableTotals(state.plan!);
+  assert.ok(state.plan!.timeline!.filter((item) => Date.parse(item.end) <= interruptionTime.getTime())
+    .every((item) => item.plannedChargeWh === 0));
+
+  const cappedRemainingWh = Math.floor(activeSlot.targetWh / 2);
+  let snapshot: AdaptivePlan | undefined;
+  const refreshed = await refreshAdaptivePlan(cleanAdaptiveChargingState({ ...scenario.state,
+    interruptedCharge: { ...interruption, remainingWh: cappedRemainingWh } }), scenario.config, {}, [], {}, at, {
+    readHistory: async () => [...scenario.samples],
+    historicalWeather: () => [],
+    solarForecastAccuracy: () => ({ learned: false, sampleCount: 0, factor: 1, measuredFactor: null,
+      meanAbsolutePercentageError: null, outcomes: [] }),
+    refreshBatteryLearning: async () => cleanBatteryLearningModel(),
+    readDemandProfileDays: async () => demandDays,
+    recordFuelCellPlanForecast: () => 0,
+    recordPlanSnapshot: (record) => { snapshot = record.plan; return 1; },
+    appendLog: () => undefined,
+  });
+  assert.ok(snapshot);
+  assert.equal(snapshot, refreshed.plan);
+  assert.equal(snapshot.slots[0]?.targetWh, cappedRemainingWh);
+  assertExecutableTotals(snapshot);
+  assert.match(snapshot.warning ?? "", /shortfall/);
+  assert.ok(snapshot.timeline?.some((item) => item.start === snapshot?.slots[0]?.start && item.plannedChargeWh! > 0));
+  assert.ok(snapshot.windows![0]!.predictedEndSocPercent! < plan.windows[0]!.predictedEndSocPercent!);
+
+  const completed = consumeCompletedAdaptiveChargingSlot(snapshot, snapshot.slots[0]!, interruptionTime, 32);
+  assertExecutableTotals(completed);
+  const activeWindow = completed.timeline?.find((item) => item.start === interruptionTime.toISOString());
+  assert.equal(activeWindow?.predictedStartSocPercent, 32);
+  assert.ok(completed.slots.every((slot) => slot.slotId !== snapshot?.slots[0]?.slotId));
 });

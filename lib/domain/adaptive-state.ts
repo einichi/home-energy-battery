@@ -2,6 +2,7 @@ import { BATTERY_LEARNING_MODEL_VERSION, cleanBatteryLearningModel } from "./bat
 import type { BatteryLearningModel } from "./battery-learning.js";
 import { discountedPlanStatus } from "./adaptive-planning.js";
 import type { AdaptiveChargeSlot } from "./adaptive-planning.js";
+import type { AdaptiveTimelineViewEntry } from "./adaptive-planning-types.js";
 import type { SolarForecast, SolarForecastAccuracy, SolarForecastHour } from "./solar-forecast.js";
 import { batteryChargingWatts } from "./automation-rules.js";
 import { finiteNumberOrNull } from "./numbers.js";
@@ -13,16 +14,25 @@ import { cleanAwayFuelCellEvidence, type AwayFuelCellEvidence, type AwayFuelCell
 const ADAPTIVE_CHARGE_SESSION_LIMIT = 30;
 const ADAPTIVE_CHARGE_SAMPLE_LIMIT = 500;
 const ADAPTIVE_CHARGING_WINDOW_SUMMARY_LIMIT = 30;
+const MAX_CHARGE_SAMPLE_GAP_HOURS = 0.1;
 
 export interface AdaptivePlanWindow {
   start: string;
   end: string;
   label?: string;
   targetSocPercent?: number | null;
+  yenPerKwh?: number;
+  planningStart?: string;
+  planningEnd?: string;
+  storedAtStartKwh?: number;
+  predictedStartSocPercent?: number | null;
+  predictedEndStoredKwh?: number;
+  predictedEndSocPercent?: number | null;
   plannedChargeKwh?: number;
   plannedStoredChargeKwh?: number;
   requestedChargeKwh?: number;
   unmetChargeKwh?: number;
+  unmetStoredChargeKwh?: number;
   schedulingWatts?: number;
   timingReserveMs?: number;
   schedulingSource?: string;
@@ -47,8 +57,15 @@ export interface AdaptivePlan {
   createdAt?: string;
   forecastFetchedAt?: string | null;
   plannedChargeKwh?: number;
+  plannedStoredChargeKwh?: number;
   requiredGridChargeKwh?: number;
   unmetChargeKwh?: number;
+  unmetStoredChargeKwh?: number;
+  expectedEndStoredKwh?: number;
+  expectedSunsetSocPercent?: number | null;
+  standbyWindowEnd?: string | null;
+  dischargeLimitPercent?: number;
+  targetSunset?: string;
   chargePerformance?: { effectiveWatts?: number };
   batteryModel?: {
     version?: number;
@@ -72,16 +89,7 @@ export interface AdaptivePlan {
     hotWaterConditionedSlotCount?: number;
     awayForecasts?: AwayFuelCellSummary[];
   } | null;
-  timeline?: Array<{
-    start: string;
-    end: string;
-    solarW?: number;
-    fuelCellP20W?: number;
-    fuelCellMedianW?: number;
-    fuelCellP80W?: number;
-    fuelCellSampleCount?: number;
-    demandW?: number;
-  }>;
+  timeline?: Array<Partial<AdaptiveTimelineViewEntry> & Pick<AdaptiveTimelineViewEntry, "start" | "end">>;
   predictedFuelCellKwh?: number;
   predictedSolarKwh?: number;
   predictedDemandKwh?: number;
@@ -777,7 +785,7 @@ export function recordAdaptiveChargeSample(
   if (state.activeLastCheckedAt) {
     const elapsedHours = Math.max(
       0,
-      Math.min(0.1, (now.getTime() - new Date(state.activeLastCheckedAt).getTime()) / 3_600_000),
+      Math.min(MAX_CHARGE_SAMPLE_GAP_HOURS, (now.getTime() - new Date(state.activeLastCheckedAt).getTime()) / 3_600_000),
     );
     state.activeChargedKwh += batteryChargingW * elapsedHours / 1000;
   }
@@ -820,10 +828,11 @@ export function adaptiveChargeBoundaryTailWh(
   const estimateEndMs = Number.isFinite(slotEndMs)
     ? Math.min(now.getTime(), slotEndMs)
     : now.getTime();
-  const elapsedMs = Math.max(0, estimateEndMs - lastSampleMs);
+  const elapsedHours = (estimateEndMs - lastSampleMs) / 3_600_000;
+  if (!(elapsedHours > 0 && elapsedHours <= MAX_CHARGE_SAMPLE_GAP_HOURS)) return 0;
   const measuredWh = Math.max(0, Number(state.activeChargedKwh) * 1000);
   const remainingWh = Math.max(0, Number(active.requestedWh) - measuredWh);
-  return Math.min(remainingWh, chargingW * elapsedMs / 3_600_000);
+  return Math.min(remainingWh, chargingW * elapsedHours);
 }
 
 

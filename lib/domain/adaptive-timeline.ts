@@ -4,6 +4,7 @@ import type { ApplicationConfig } from "../contracts/configuration.js";
 import type { AdaptiveChargeSlot, AdaptiveTimelineSlot, AdaptiveTimelineViewEntry } from "./adaptive-planning-types.js";
 import { discountedTimelineWindows } from "./adaptive-plan-utils.js";
 import { discountedWindowSolarOpportunity } from "./adaptive-window-policy.js";
+import type { AdaptivePlan, AdaptivePlanWindow } from "./adaptive-state.js";
 
 export function cumulativeRangeNeeds(
   timeline: readonly AdaptiveTimelineSlot[],
@@ -81,22 +82,24 @@ export function buildAdaptiveChargingTimelineView({
   maximumChargeWatts = Number.POSITIVE_INFINITY,
   config,
   standbyWindowEnd = null,
+  observedSoc,
 }: {
   timeline?: AdaptiveTimelineSlot[];
-  slots?: AdaptiveChargeSlot[];
+  slots?: Partial<AdaptiveChargeSlot>[];
   initialStoredKwh: number;
   floorKwh: number;
   capacityKwh: number;
   chargeToStoredRatio?: number;
   maximumChargeWatts?: number;
-  config: Pick<ApplicationConfig, "rateBands" | "standardRateYenPerKwh">;
+  config?: Pick<ApplicationConfig, "rateBands" | "standardRateYenPerKwh">;
   standbyWindowEnd?: string | null;
+  observedSoc?: { atMs: number; percent: number };
 }) {
   let storedKwh = Math.max(0, Math.min(capacityKwh, Number(initialStoredKwh)));
   const normalizedSlots = slots.map((slot) => ({
     ...slot,
-    startMs: new Date(slot.start).getTime(),
-    endMs: new Date(slot.end).getTime(),
+    startMs: Date.parse(slot.start ?? ""),
+    endMs: Date.parse(slot.end ?? ""),
     targetKwh: Math.max(0, Number(slot.targetWh) || 0) / 1000,
   })).filter((slot) => Number.isFinite(slot.startMs)
     && Number.isFinite(slot.endMs)
@@ -115,6 +118,8 @@ export function buildAdaptiveChargingTimelineView({
     const boundaries = [...new Set([
       interval.startMs,
       interval.endMs,
+      ...(observedSoc && observedSoc.atMs > interval.startMs && observedSoc.atMs < interval.endMs
+        ? [observedSoc.atMs] : []),
       ...intervalSlots.flatMap((slot) => [
         Math.max(interval.startMs, slot.startMs),
         Math.min(interval.endMs, slot.endMs),
@@ -127,12 +132,17 @@ export function buildAdaptiveChargingTimelineView({
       const segmentDurationMs = segmentEndMs - segmentStartMs;
       if (!(segmentDurationMs > 0)) continue;
       const intervalFraction = segmentDurationMs / intervalDurationMs;
+      let plannedChargeWh = 0;
+      let predictedStoredChargeWh = 0;
       const plannedChargeKwh = intervalSlots.reduce((sum, slot) => {
-        const overlapMs = Math.max(
-          0,
-          Math.min(segmentEndMs, slot.endMs) - Math.max(segmentStartMs, slot.startMs),
-        );
-        return sum + slot.targetKwh * overlapMs / (slot.endMs - slot.startMs);
+        const durationMs = slot.endMs - slot.startMs;
+        const chargeWhAt = (time: number) => slot.targetKwh * 1000
+          * Math.max(0, Math.min(time - slot.startMs, durationMs)) / durationMs;
+        const startWh = chargeWhAt(segmentStartMs);
+        const endWh = chargeWhAt(segmentEndMs);
+        plannedChargeWh += Math.round(endWh) - Math.round(startWh);
+        predictedStoredChargeWh += Math.round(endWh * chargeToStoredRatio) - Math.round(startWh * chargeToStoredRatio);
+        return sum + (endWh - startWh) / 1000;
       }, 0);
       const segment: AdaptiveTimelineSlot = {
         ...interval,
@@ -147,10 +157,11 @@ export function buildAdaptiveChargingTimelineView({
       };
       const standbyHold = segmentStartMs < new Date(standbyWindowEnd ?? "").getTime();
       const chargingSegment = normalizedSlots.some((slot) => slot.continuousWindowCharge
-        && segmentStartMs >= slot.startMs && segmentStartMs < new Date(slot.windowEnd ?? slot.end).getTime());
+        && segmentStartMs >= slot.startMs && segmentStartMs < Date.parse(slot.windowEnd ?? slot.end ?? ""));
       if (standbyHold) segment.netKwh = 0;
       else if (chargingSegment) segment.netKwh = Math.max(0, Number(segment.netKwh || 0));
       else if (interval.band && !solarResponsiveIntervals.has(interval)) segment.netKwh = 0;
+      if (observedSoc?.atMs === segmentStartMs) storedKwh = capacityKwh * observedSoc.percent / 100;
       const startingStoredKwh = storedKwh;
       storedKwh = applyAdaptiveChargingTimelineSlot(
         storedKwh,
@@ -162,11 +173,11 @@ export function buildAdaptiveChargingTimelineView({
         maximumChargeWatts,
       );
       const durationHours = segmentDurationMs / 3_600_000;
-      const rate = interval.band ?? rateForTimestamp(
+      const rate = interval.displayRate ?? interval.band ?? (config ? rateForTimestamp(
         config.rateBands,
         new Date(segmentStartMs),
         config.standardRateYenPerKwh,
-      );
+      ) : null);
       view.push({
         start: new Date(segmentStartMs).toISOString(),
         end: new Date(segmentEndMs).toISOString(),
@@ -182,12 +193,64 @@ export function buildAdaptiveChargingTimelineView({
         discounted: Boolean(interval.band),
         rateLabel: rate?.label ?? null,
         yenPerKwh: finiteNumberOrNull(rate?.yenPerKwh),
-        plannedChargeWh: Math.round(plannedChargeKwh * 1000),
-        predictedStoredChargeWh: Math.round(plannedChargeKwh * chargeToStoredRatio * 1000),
+        plannedChargeWh,
+        predictedStoredChargeWh,
         away: interval.away === true,
         awayDemandConfidence: interval.awayDemandConfidence ?? null,
       });
     }
   }
   return view;
+}
+
+export function reprojectAdaptiveChargingTimeline(
+  plan: Pick<AdaptivePlan, "timeline" | "batteryModel" | "chargePerformance" | "currentSocPercent"
+    | "dischargeLimitPercent" | "fuelCellModel" | "standbyWindowEnd"> & { windows?: Partial<AdaptivePlanWindow>[] },
+  slots: Partial<AdaptiveChargeSlot>[],
+  observedSoc?: { atMs: number; percent: number },
+) {
+  const capacityKwh = Number(plan.batteryModel?.capacityKwh) || 0;
+  const maximumChargeWatts = plan.chargePerformance?.effectiveWatts ?? Number.POSITIVE_INFINITY;
+  const chargeToStoredRatio = plan.batteryModel?.chargeToStoredRatio ?? 1;
+  const timeline = (plan.timeline ?? []).flatMap((entry): AdaptiveTimelineSlot[] => {
+    const startMs = Date.parse(entry.start);
+    const endMs = Date.parse(entry.end);
+    if (!Number.isFinite(startMs) || !(endMs > startMs)) return [];
+    const durationHours = (endMs - startMs) / 3_600_000;
+    const solarW = entry.solarW ?? 0;
+    const demandW = entry.demandW ?? 0;
+    const fuelCellP20W = entry.fuelCellP20W ?? 0;
+    const band = entry.discounted ? { label: entry.rateLabel ?? "Discounted", yenPerKwh: entry.yenPerKwh ?? 0 } : null;
+    const window = band ? plan.windows?.find((candidate) => Date.parse(candidate.start ?? "") <= startMs
+      && endMs <= Date.parse(candidate.end ?? "") && (candidate.yenPerKwh ?? band.yenPerKwh) === band.yenPerKwh) : undefined;
+    return [{
+      startMs,
+      endMs,
+      demandW,
+      solarKwh: solarW * durationHours / 1000,
+      fuelCellP20Kwh: fuelCellP20W * durationHours / 1000,
+      fuelCellMedianKwh: (entry.fuelCellMedianW ?? 0) * durationHours / 1000,
+      fuelCellP80Kwh: (entry.fuelCellP80W ?? 0) * durationHours / 1000,
+      fuelCellSampleCount: entry.fuelCellSampleCount,
+      netKwh: (solarW + (plan.fuelCellModel?.influence === "active" ? fuelCellP20W : 0) - demandW) * durationHours / 1000,
+      band,
+      displayRate: { label: entry.rateLabel ?? null, yenPerKwh: entry.yenPerKwh ?? null },
+      rateWindowStartMs: window ? Date.parse(window.start ?? "") : undefined,
+      rateWindowEndMs: window ? Date.parse(window.end ?? "") : undefined,
+      chargeCapacityKwh: band ? maximumChargeWatts * durationHours / 1000 : 0,
+      away: entry.away,
+      awayDemandConfidence: entry.awayDemandConfidence,
+    }];
+  });
+  return buildAdaptiveChargingTimelineView({
+    timeline,
+    slots,
+    initialStoredKwh: capacityKwh * (plan.currentSocPercent ?? plan.timeline?.[0]?.predictedStartSocPercent ?? 0) / 100,
+    floorKwh: capacityKwh * Math.max(0, plan.dischargeLimitPercent ?? 0) / 100,
+    capacityKwh,
+    chargeToStoredRatio,
+    maximumChargeWatts,
+    standbyWindowEnd: plan.standbyWindowEnd,
+    observedSoc,
+  });
 }

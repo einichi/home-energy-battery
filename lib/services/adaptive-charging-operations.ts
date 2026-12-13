@@ -7,6 +7,7 @@ import {
 import {
   adaptiveChargingSlotEndDelayMs,
   adaptiveChargingSlotEndKey,
+  consumeCompletedAdaptiveChargingSlot,
   preserveInterruptedAdaptiveCharge,
 } from "../domain/adaptive-control.js";
 import { batteryChargingWatts, batteryOperationMode } from "../domain/automation-rules.js";
@@ -128,6 +129,8 @@ export function createAdaptiveChargingOperations({
     const windowEnded = Number.isFinite(windowEndMs)
       && (now.getTime() >= windowEndMs || (Number.isFinite(slotEndMs) && slotEndMs >= windowEndMs));
     const reason = windowEnded ? "Planned discounted window ended" : "Planned charging slot ended";
+    const completedSlot = state.activeSlot;
+    const observedSoc = state.activeChargeSession?.latestSocPercent;
     try {
       if (windowEnded) await (options.release ?? release)(state, reason, now);
       else await (options.suspend ?? suspendInStandby)(state, reason, now, null, execute, state.activeSlot?.windowEnd);
@@ -138,6 +141,7 @@ export function createAdaptiveChargingOperations({
       await (options.writeState ?? writeState)(state);
       return { stopped: false, retryMs: retryDelayMs, error: message };
     }
+    if (state.plan && completedSlot) state.plan = consumeCompletedAdaptiveChargingSlot(state.plan, completedSlot, now, observedSoc);
     finalizeExpiredAdaptiveChargingWindow(state, state.activeWindowExecution?.latestSocPercent, now);
     state.lastResult = { ok: true, at: now.toISOString(), kind: "stop", reason: reason.toLowerCase() };
     await (options.writeState ?? writeState)(state);

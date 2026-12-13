@@ -1319,6 +1319,23 @@ assert.equal(boundaryEstimatedChargeSession!.deliveredWh, 1000);
 
 assert.equal(boundaryEstimatedChargeSession!.estimatedDeliveryWh, 100);
 
+const daytimeWindowEnd = new Date(2026, 6, 11, 13);
+const staleBoundaryState = cleanAdaptiveChargingState({
+  activeChargedKwh: 0.9,
+  activeChargeSession: {
+    startedAt: new Date(2026, 6, 11, 11).toISOString(),
+    requestedWh: 2000,
+    startSocPercent: 20,
+    latestSocPercent: 38,
+    latestChargingW: 2192,
+    lastSampleAt: new Date(2026, 6, 11, 11, 10).toISOString(),
+    slotEnd: daytimeWindowEnd.toISOString(),
+  },
+});
+const staleBoundarySession = finalizeAdaptiveChargeSession(staleBoundaryState, "Planned discounted window ended", daytimeWindowEnd);
+assert.equal(staleBoundarySession?.estimatedDeliveryWh, 0);
+assert.equal(staleBoundarySession?.deliveredWh, 900);
+
 
 const nonBoundaryChargeState: Record<string, any> = {
   activeChargedKwh: 0.9,
@@ -2147,6 +2164,11 @@ const deadlineState: Record<string, any> = {
     targetWh: 1050,
   },
 };
+deadlineState.plan = {
+  slots: [deadlineState.activeSlot],
+  plannedChargeKwh: 1.05,
+  timeline: [{ start: deadlineState.activeSlot.start, end: deadlineState.activeSlot.end, plannedChargeWh: 1050 }],
+};
 
 const deadlineKey = adaptiveChargingSlotEndKey(deadlineState);
 
@@ -2203,6 +2225,9 @@ assert.equal(deadlineWriteCount, 1);
 assert.equal(deadlineState.owner, null);
 
 assert.equal(deadlineState.activeSlot, null);
+assert.deepEqual(deadlineState.plan.slots, []);
+assert.equal(deadlineState.plan.plannedChargeKwh, 0);
+assert.equal(deadlineState.plan.timeline[0].plannedChargeWh, 0);
 
 // The deadline must not release to Auto while the Demand Guard owns Standby.
 const guardDeadlineState = {

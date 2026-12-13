@@ -2,7 +2,7 @@ import { effectiveBatteryLearningModel } from "./battery-learning.js";
 import { buildFuelCellGenerationModel, predictAwayDemand, predictBranchDemand } from "./demand-forecast.js";
 import { finiteNumberOrNull } from "./numbers.js";
 import { applySolarForecastBias, forecastHourForInterval, learnedSolarFactor, nextPlanningBoundary, planningSunsetWithDiscountedWindow, solarCalibrationFactor, solarPowerFromIrradiance, temperatureByDayFromWeather } from "./solar-forecast.js";
-import { discountedBandOccurrence, discountedBandOccurrences, discountedHorizonEndMs, explicitDiscountedBand } from "./tariffs.js";
+import { discountedBandOccurrence, discountedBandOccurrences, discountedHorizonEndMs, explicitDiscountedBand, rateBandBoundaries } from "./tariffs.js";
 import { AWAY_RETURN_BUFFER_MS, halfHourIndex, isAwayAt, localDayKey, MILLISECONDS_PER_DAY } from "./time.js";
 import { latestFiniteSocPercent, planningHorizon } from "./adaptive-plan-utils.js";
 import { adaptiveChargingBaseAvailability, forecastIsFresh } from "./adaptive-availability.js";
@@ -57,19 +57,28 @@ export function buildAdaptiveChargingPlan({
   // the next day, but never past the last forecast hour and never shorter than
   // the sunset's spanning discounted window.
   const lastForecastHourMs = new Date(forecast.hours.at(-1)?.timestamp ?? "").getTime();
-  const { endMs: coveredEndMs, truncated: horizonTruncated } = planningHorizon(
+  const minimumHorizonMs = Date.parse(coverage.requiredThrough!);
+  const { endMs: coveredEndMs, truncated: forecastLimited } = planningHorizon(
     now.getTime(),
     lastForecastHourMs,
-    Math.max(discountedHorizonEndMs(config, sunset.timestamp), Date.parse(coverage.requiredThrough!)),
+    Math.max(discountedHorizonEndMs(config, sunset.timestamp), minimumHorizonMs),
     LOOK_AHEAD_MS,
   );
-  // For a limited forecast, stop at a recharge opportunity rather than model
-  // a final charging window whose following demand is unknown.
-  const horizonEndMs = horizonTruncated
-    ? discountedBandOccurrences(config, now, 72 * 3_600_000)
-      .map((window) => Date.parse(window.start))
-      .filter((start) => start >= Date.parse(coverage.requiredThrough!) && start <= coveredEndMs).at(-1)!
-    : coveredEndMs;
+  // Give a window that straddles the look-ahead cutoff time to serve the
+  // demand through the next recharge opportunity. If coverage is too short,
+  // stop before the last window whose following demand would be unknown.
+  const rechargeWindows = discountedBandOccurrences(config, now, 72 * 3_600_000);
+  const rechargeStarts = rechargeWindows.map((window) => Date.parse(window.start));
+  const cutWindow = rechargeWindows.find((window) => Date.parse(window.start) < coveredEndMs
+    && coveredEndMs < Date.parse(window.end));
+  const nextRecharge = cutWindow
+    ? rechargeStarts.find((start) => start >= Date.parse(cutWindow.end))
+    : undefined;
+  const completeExtension = nextRecharge !== undefined && nextRecharge <= lastForecastHourMs;
+  const horizonTruncated = forecastLimited || (cutWindow !== undefined && !completeExtension);
+  const horizonEndMs = completeExtension ? nextRecharge
+    : horizonTruncated ? rechargeStarts.findLast((start) => start >= minimumHorizonMs && start <= coveredEndMs) ?? minimumHorizonMs
+      : coveredEndMs;
   const historicalWeather = state.historicalWeather ?? [];
   const temperatures = temperatureByDayFromWeather([...historicalWeather, ...forecast.hours]);
   const soc = latestFiniteSocPercent(samples);
@@ -123,6 +132,7 @@ export function buildAdaptiveChargingPlan({
     const buffer = Math.min(AWAY_RETURN_BUFFER_MS, (until - from) / 4);
     return [from, until, until - buffer];
   }).filter(Number.isFinite);
+  const tariffBoundaries = rateBandBoundaries(config, startMs, horizonEndMs);
   for (let time = startMs; time < horizonEndMs;) {
     const date = new Date(time);
     const dayKey = localDayKey(date);
@@ -141,7 +151,11 @@ export function buildAdaptiveChargingPlan({
       demandByDay.set(dayKey, { home, away });
     }
     const demand = demandByDay.get(dayKey)!;
-    const slotEndMs = Math.min(nextPlanningBoundary(time, horizonEndMs), ...awayBoundaries.filter((boundary) => boundary > time));
+    const slotEndMs = Math.min(
+      nextPlanningBoundary(time, horizonEndMs),
+      tariffBoundaries.find((boundary) => boundary > time) ?? horizonEndMs,
+      ...awayBoundaries.filter((boundary) => boundary > time),
+    );
     const hour = forecastHourForInterval(forecast, time, slotEndMs);
     const factor = solarCalibrationFactor(calibration, date);
     const uncorrectedSolarW = solarPowerFromIrradiance(hour?.tiltedIrradianceWm2, config, factor);
@@ -255,6 +269,7 @@ export function buildAdaptiveChargingPlan({
     currentSocPercent: soc,
     dischargeLimitPercent: dischargeLimit,
     dischargeLimitReadAt: new Date(dischargeLimitReadAt).toISOString(),
+    ...(standbyWindowEnd ? { standbyWindowEnd } : {}),
     targetSocPercent: Number(config.adaptiveCharging.targetSocPercent),
     expectedSunsetSocPercent,
     horizonEnd: new Date(horizonEndMs).toISOString(),

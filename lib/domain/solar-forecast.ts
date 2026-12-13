@@ -1,7 +1,7 @@
 import type { ApplicationConfig } from "../contracts/configuration.js";
 import { median } from "./statistics.js";
 import { localDayKey } from "./time.js";
-import { explicitDiscountedBand } from "./tariffs.js";
+import { discountedBandOccurrences } from "./tariffs.js";
 
 type DateInput = Date | string | number;
 
@@ -367,17 +367,14 @@ export function planningSunsetWithDiscountedWindow(
   now: Date = new Date(),
 ): (Pick<SolarForecastDay, "date"> & Partial<Pick<SolarForecastDay, "sunrise" | "sunset">> & { timestamp: number }) | null {
   const startMs = now.getTime();
+  const nextDiscount = discountedBandOccurrences(config, now)[0];
+  if (!nextDiscount) return null;
+  const discountStartMs = Date.parse(nextDiscount.start);
   return (forecast?.days ?? [])
     .map((day) => ({ ...day, timestamp: new Date(day.sunset ?? Number.NaN).getTime() }))
     .filter((day) => Number.isFinite(day.timestamp) && day.timestamp > startMs)
     .sort((left, right) => left.timestamp - right.timestamp)
-    .find((day) => {
-      for (let time = startMs; time < day.timestamp;) {
-        if (explicitDiscountedBand(config, new Date(time))) return true;
-        time = nextPlanningBoundary(time, day.timestamp);
-      }
-      return false;
-    }) ?? null;
+    .find((day) => discountStartMs < day.timestamp) ?? null;
 }
 
 export function adaptiveChargingTimezoneError(

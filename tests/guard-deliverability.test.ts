@@ -13,6 +13,7 @@ function outcome(
   day: number,
   {
     deliveredWh = 2_000,
+    estimatedDeliveryWh = 0,
     interruptionCount = 0,
     guardInterruptedMs = 0,
     solarHeadroomInterruptionCount = 0,
@@ -25,7 +26,7 @@ function outcome(
     label: "Daytime discount",
     plannedWh: 2_000,
     deliveredWh,
-    estimatedDeliveryWh: 0,
+    estimatedDeliveryWh,
     interruptionCount,
     guardInterruptedMs,
     solarHeadroomInterruptionCount,
@@ -37,8 +38,8 @@ function outcome(
 const history = [
   outcome(6),
   outcome(7),
-  outcome(8, { deliveredWh: 1_500, interruptionCount: 1, guardInterruptedMs: 10 * 60_000 }),
-  outcome(9, { deliveredWh: 1_000, interruptionCount: 1, guardInterruptedMs: 30 * 60_000 }),
+  outcome(8, { deliveredWh: 1_500, estimatedDeliveryWh: 200, interruptionCount: 1, guardInterruptedMs: 10 * 60_000 }),
+  outcome(9, { deliveredWh: 1_000, estimatedDeliveryWh: 300, interruptionCount: 1, guardInterruptedMs: 30 * 60_000 }),
 ];
 
 const learned = guardDeliverabilityForWindow(history, {
