@@ -1,3 +1,4 @@
+import { energyMeasurement, rollupInterval } from "./history-measurements.js";
 import { finiteNumberOrNull } from "./numbers.js";
 import { median, percentile } from "./statistics.js";
 import { recentTaperWatts, type ChargeCurveSample } from "./recent-taper.js";
@@ -304,22 +305,21 @@ export function cleanBatteryLearningModel(input: unknown = {}): BatteryLearningM
 
 
 export function batteryLearningRollupInterval(sample: HistorySample): BatteryLearningInterval | null {
-  const startMs = new Date(sample.rollupStart ?? sample.timestamp ?? "").getTime();
-  const endMs = new Date(sample.rollupEnd ?? sample.timestamp ?? "").getTime();
-  const startSoc = Number(sample?.startStateOfChargePercent ?? sample?.stateOfChargePercent);
-  const endSoc = Number(sample?.endStateOfChargePercent ?? sample?.stateOfChargePercent);
-  const chargeWh = Math.max(0, Number(sample?.batteryChargeKwh) || 0) * 1000;
-  const dischargeWh = Math.max(0, Number(sample?.batteryDischargeKwh) || 0) * 1000;
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
-  if (!Number.isFinite(startSoc) || !Number.isFinite(endSoc)) return null;
+  const interval = rollupInterval(sample);
+  if (!interval) return null;
+  const { startMs, endMs, durationSeconds } = interval;
+  const startSoc = finiteNumberOrNull(sample.startStateOfChargePercent ?? sample.stateOfChargePercent);
+  const endSoc = finiteNumberOrNull(sample.endStateOfChargePercent ?? sample.stateOfChargePercent);
+  if (startSoc === null || endSoc === null || startSoc < 0 || startSoc > 100 || endSoc < 0 || endSoc > 100) return null;
+  const charge = energyMeasurement(sample, "batteryChargeKwh");
+  const discharge = energyMeasurement(sample, "batteryDischargeKwh");
+  const chargeWh = (charge?.kwh ?? 0) * 1000;
+  const dischargeWh = (discharge?.kwh ?? 0) * 1000;
   const mixed = chargeWh >= 10 && dischargeWh >= 10;
   const direction = mixed ? null : chargeWh >= 10 ? "charge" : dischargeWh >= 10 ? "discharge" : null;
   if (!direction) return null;
   const energyWh = direction === "charge" ? chargeWh : dischargeWh;
-  const coveredSeconds = Number(sample?.coverageSeconds?.[
-    direction === "charge" ? "batteryChargeKwh" : "batteryDischargeKwh"
-  ]);
-  const durationSeconds = (endMs - startMs) / 1000;
+  const measured = direction === "charge" ? charge : discharge;
   return {
     startMs,
     endMs,
@@ -327,7 +327,7 @@ export function batteryLearningRollupInterval(sample: HistorySample): BatteryLea
     endSoc,
     direction,
     energyWh,
-    coverageSeconds: Number.isFinite(coveredSeconds) ? coveredSeconds : durationSeconds,
+    coverageSeconds: measured?.coverageSeconds ?? 0,
     durationSeconds,
     manualAction: sample?.manualAction === true,
   };

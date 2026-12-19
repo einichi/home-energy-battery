@@ -244,7 +244,16 @@ still block charging. If Ene-Farm is actively influencing a plan but a target
 half-hour has fewer than four historical days, that plan is unavailable rather
 than assuming unknown generation is zero for battery headroom.
 
-Backtest engine version 2 evaluates plan components over the same sunset
+Demand history, solar calibration and ENE-FARM forecasting use the start of
+each half-hour rollup for the forecast bucket and the observation timestamp
+for freshness. Solar calibration weights readings within each bucket by their
+covered seconds. A measured zero counts as data. A missing reading contributes
+no coverage. Battery learning requires recorded energy coverage, so older
+rollups without it cannot establish a reliable charge or discharge rate.
+
+Backtest engine version 3 pairs each energy value with its own coverage and
+ignores coverage without a matching reading. It scores the same plan snapshot
+versions as engine 2. It evaluates plan components over the same sunset
 period, checks measurement coverage, and excludes unsupported older plan
 snapshots. Ene-Farm scores use one forecast per target interval, the latest issue
 available at least thirty minutes before the interval, with at least 80% measured

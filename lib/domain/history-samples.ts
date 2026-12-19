@@ -1,10 +1,10 @@
+import { integratePower, maximumIntegrationGapMs } from "./history-measurements.js";
 import { COUNTER_POLICIES, cumulativeCounterDeltaResult } from "../counter-utils.js";
 import type { HistoryResolution, HistorySample } from "../contracts/history.js";
 import { finiteNumberOrNull as finite } from "./numbers.js";
 import { timestampMs } from "./values.js";
 
 export const ENERGY_CALCULATION_VERSION = 4;
-const DEFAULT_MAX_INTEGRATION_GAP_MS = 35 * 60_000;
 
 const ENERGY_KEYS: string[] = [
   "branchDemandKwh",
@@ -47,14 +47,7 @@ const DERIVED_SAMPLE_KEYS: string[] = [
 ];
 
 
-export function localBucketStart(timeMs: number, resolution: HistoryResolution): number {
-  const date = new Date(timeMs);
-  if (resolution === "daily") {
-    return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-  }
-  const minute = date.getMinutes() < 30 ? 0 : 30;
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours(), minute).getTime();
-}
+export { localBucketStart } from "./history-measurements.js";
 
 export function bucketEnd(startMs: number, resolution: HistoryResolution): number {
   if (resolution === "daily") {
@@ -63,12 +56,6 @@ export function bucketEnd(startMs: number, resolution: HistoryResolution): numbe
     return date.getTime();
   }
   return startMs + 30 * 60_000;
-}
-
-function maximumIntegrationGapMs(sample: HistorySample): number {
-  const expectedSeconds = finite(sample?.expectedIntervalSeconds);
-  if (expectedSeconds === null) return DEFAULT_MAX_INTEGRATION_GAP_MS;
-  return Math.max(90_000, Math.min(2 * 60 * 60_000, expectedSeconds * 2.5 * 1000));
 }
 
 interface IntervalEnergyDetails {
@@ -100,27 +87,7 @@ function intervalEnergyDetails(
       endMs,
     };
   }
-  const currentWatts = finite(sample?.[wattsKey]);
-  const previousWatts = finite(previousSample?.[wattsKey]);
-  const currentMs = timestampMs(sample?.timestamp);
-  const previousMs = timestampMs(previousSample?.timestamp);
-  const elapsedMs = currentMs === null || previousMs === null ? Number.NaN : currentMs - previousMs;
-  if (currentWatts === null
-    || previousWatts === null
-    || !Number.isFinite(elapsedMs)
-    || elapsedMs <= 0
-    || elapsedMs > maximumIntegrationGapMs(sample)) return null;
-  const current = transform(currentWatts);
-  const previous = transform(previousWatts);
-  const averageWatts = (current + previous) / 2;
-  return {
-    value: elapsedMs / 3_600_000 * averageWatts / 1000,
-    seconds: elapsedMs / 1000,
-    quality: "integrated",
-    averageWatts,
-    startMs: previousMs,
-    endMs: currentMs,
-  };
+  return integratePower(sample, previousSample, sample[wattsKey], previousSample?.[wattsKey], transform);
 }
 
 export function intervalEnergy(sample: HistorySample, previousSample: HistorySample | null, directKey: string, wattsKey: string, transform: (value: number) => number = (value) => Math.max(0, value)): number | null {
@@ -171,25 +138,12 @@ export function enrichHistorySample(sample: HistorySample, previousSample: Histo
       enriched[directKey] = details.value;
       coverageSeconds[directKey] = Math.max(Number(coverageSeconds[directKey] ?? 0), details.seconds);
       energyQuality[directKey] = details.quality;
-      let averageWatts = details.averageWatts;
-      let powerSeconds = details.seconds;
-      if (averageWatts === null) {
-        const currentWatts = finite(sample?.[wattsKey]);
-        const previousWatts = finite(baseline?.[wattsKey]);
-        const currentMs = timestampMs(sample?.timestamp);
-        const previousMs = timestampMs(baseline?.timestamp);
-        const elapsedMs = currentMs === null || previousMs === null ? Number.NaN : currentMs - previousMs;
-        if (currentWatts !== null
-          && previousWatts !== null
-          && elapsedMs > 0
-          && elapsedMs <= maximumIntegrationGapMs(sample)) {
-          averageWatts = (transform(currentWatts) + transform(previousWatts)) / 2;
-          powerSeconds = elapsedMs / 1000;
-        }
-      }
-      if (averageWatts !== null) {
-        powerCoverageSeconds[wattsKey] = powerSeconds;
-        intervalAveragePowerW[wattsKey] = averageWatts;
+      const power = details.averageWatts === null
+        ? integratePower(sample, baseline, sample[wattsKey], baseline?.[wattsKey], transform)
+        : details;
+      if (power?.averageWatts != null) {
+        powerCoverageSeconds[wattsKey] = power.seconds;
+        intervalAveragePowerW[wattsKey] = power.averageWatts;
       }
       if (details.startMs !== null) energyIntervalStart[directKey] = new Date(details.startMs).toISOString();
     }
@@ -199,20 +153,21 @@ export function enrichHistorySample(sample: HistorySample, previousSample: Histo
   // directly when the raw battery power is available.
   {
     const baseline = baselineForMetric(previousSample, metricBaselines, "batteryPowerW");
-    const currentWatts = finite(sample?.batteryPowerW);
-    const previousWatts = finite(baseline?.batteryPowerW);
-    const currentMs = timestampMs(sample?.timestamp);
-    const previousMs = timestampMs(baseline?.timestamp);
-    const elapsedMs = currentMs === null || previousMs === null ? Number.NaN : currentMs - previousMs;
-    if (currentWatts !== null && previousWatts !== null
-      && Number.isFinite(elapsedMs) && elapsedMs > 0 && elapsedMs <= maximumIntegrationGapMs(sample)) {
-      intervalAveragePowerW.batteryPowerW = (currentWatts + previousWatts) / 2;
-      powerCoverageSeconds.batteryPowerW = elapsedMs / 1000;
+    const power = integratePower(sample, baseline, sample.batteryPowerW, baseline?.batteryPowerW, (watts) => watts);
+    if (power) {
+      intervalAveragePowerW.batteryPowerW = power.averageWatts;
+      powerCoverageSeconds.batteryPowerW = power.seconds;
     }
   }
   const circuitEnergyKwh: Record<string, number | null> = { ...(sample.circuitEnergyKwh ?? {}) };
   for (const [channel, watts] of Object.entries(sample?.circuitPowerW ?? {})) {
     const circuitKey = `circuit:${channel}`;
+    const baseline = metricBaselines?.[circuitKey] ?? previousSample;
+    const power = integratePower(sample, baseline, watts, baseline?.circuitPowerW?.[channel]);
+    if (power) {
+      powerCoverageSeconds[circuitKey] = power.seconds;
+      intervalAverageCircuitPowerW[channel] = power.averageWatts;
+    }
     if (finite(circuitEnergyKwh[channel]) !== null) {
       const startMs = timestampMs(sample?.energyIntervalStart?.[circuitKey] ?? previousSample?.timestamp);
       const endMs = timestampMs(sample?.timestamp);
@@ -221,34 +176,11 @@ export function enrichHistorySample(sample: HistorySample, previousSample: Histo
       coverageSeconds[circuitKey] = seconds;
       energyQuality[circuitKey] = sample?.energyQuality?.[circuitKey] ?? "counter";
       if (startMs !== null) energyIntervalStart[circuitKey] = new Date(startMs).toISOString();
-      const baseline = metricBaselines?.[circuitKey] ?? previousSample;
-      const previousWatts = finite(baseline?.circuitPowerW?.[channel]);
-      const currentWatts = finite(watts);
-      const previousMs = timestampMs(baseline?.timestamp);
-      const elapsedMs = endMs === null || previousMs === null ? Number.NaN : endMs - previousMs;
-      if (currentWatts !== null
-        && previousWatts !== null
-        && elapsedMs > 0
-        && elapsedMs <= maximumIntegrationGapMs(sample)) {
-        powerCoverageSeconds[circuitKey] = elapsedMs / 1000;
-        intervalAverageCircuitPowerW[channel] = (Math.max(0, currentWatts) + Math.max(0, previousWatts)) / 2;
-      }
-      continue;
-    }
-    const baseline = metricBaselines?.[`circuit:${channel}`] ?? previousSample;
-    const currentMs = timestampMs(sample.timestamp);
-    const previousMs = timestampMs(baseline?.timestamp);
-    const previousWatts = finite(baseline?.circuitPowerW?.[channel]);
-    const currentWatts = finite(watts);
-    const elapsedMs = currentMs === null || previousMs === null ? Number.NaN : currentMs - previousMs;
-    if (currentWatts !== null && previousWatts !== null && previousMs !== null && elapsedMs > 0 && elapsedMs <= maximumIntegrationGapMs(sample)) {
-      const averageWatts = (Math.max(0, currentWatts) + Math.max(0, previousWatts)) / 2;
-      circuitEnergyKwh[channel] = elapsedMs / 3_600_000 * averageWatts / 1000;
-      coverageSeconds[circuitKey] = elapsedMs / 1000;
-      energyQuality[circuitKey] = "integrated";
-      powerCoverageSeconds[circuitKey] = elapsedMs / 1000;
-      intervalAverageCircuitPowerW[channel] = averageWatts;
-      energyIntervalStart[circuitKey] = new Date(previousMs).toISOString();
+    } else if (power) {
+      circuitEnergyKwh[channel] = power.value;
+      coverageSeconds[circuitKey] = power.seconds;
+      energyQuality[circuitKey] = power.quality;
+      energyIntervalStart[circuitKey] = new Date(power.startMs).toISOString();
     }
   }
   if (Object.keys(circuitEnergyKwh).length) enriched.circuitEnergyKwh = circuitEnergyKwh;

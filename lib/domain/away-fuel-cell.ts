@@ -1,3 +1,4 @@
+import { powerMeasurement, type PowerSample } from "./history-measurements.js";
 import type { AwayPeriod } from "./time.js";
 import { awayPeriodContains, MILLISECONDS_PER_DAY } from "./time.js";
 import { finiteNumberOrNull } from "./numbers.js";
@@ -46,17 +47,11 @@ export interface AwayFuelCellConfig {
   fuelCellProxyHosts?: string[];
 }
 
-interface FuelCellEvidenceSample {
+interface FuelCellEvidenceSample extends PowerSample {
   timestamp?: string;
-  rollupStart?: string;
-  rollupEnd?: string;
-  fuelCellPowerW?: unknown;
   fuelCellGenerationState?: unknown;
   fuelCellSourceHost?: unknown;
   fuelCellSourceHosts?: unknown;
-  expectedIntervalSeconds?: unknown;
-  intervalAveragePowerW?: { fuelCellPowerW?: unknown; branchDemandW?: unknown };
-  powerCoverageSeconds?: { fuelCellPowerW?: unknown; branchDemandW?: unknown };
 }
 
 export function awayFuelCellDeviceKey(config: AwayFuelCellConfig): string | null {
@@ -160,22 +155,22 @@ export function inferAwayFuelCell(
   let lastGenerating = same && prior.lastGeneratingAt ? Date.parse(prior.lastGeneratingAt) : null;
   let lastConflictingReading: number | null = null;
   const readings = samples.flatMap((sample) => {
-    const at = Date.parse(sample.timestamp ?? "");
-    const rollup = sample.rollupStart !== undefined || sample.rollupEnd !== undefined;
-    const start = rollup ? Date.parse(sample.rollupStart ?? "") : at;
-    const end = rollup ? Date.parse(sample.rollupEnd ?? "") : at;
-    const watts = finiteNumberOrNull(sample.intervalAveragePowerW?.fuelCellPowerW ?? sample.fuelCellPowerW);
+    const reading = powerMeasurement(sample, "fuelCellPowerW", nowMs);
+    if (!reading) return [];
+    const { observedMs: at, watts, rollup } = reading;
+    const start = rollup?.startMs ?? at;
+    const end = rollup?.endMs ?? at;
     const rollupSources = sample.fuelCellSourceHosts && typeof sample.fuelCellSourceHosts === "object"
       ? Object.keys(sample.fuelCellSourceHosts) : [];
-    if (!Number.isFinite(at) || !Number.isFinite(start) || !Number.isFinite(end)
-      || at > nowMs || end > nowMs || end < windowStart || start > windowEnd
-      || watts === null || watts < 0
+    if (end < windowStart || start > windowEnd
       || (sample.fuelCellSourceHost && !sourceHosts.includes(String(sample.fuelCellSourceHost)))
       || rollupSources.some((host) => !sourceHosts.includes(host))) return [];
     // A zero reading while the appliance reports an active transition is not evidence of being off.
     const generating = watts > AWAY_FUEL_CELL_GENERATION_THRESHOLD_W;
     const reliable = generating || !["generating", "starting", "stopping"].includes(String(sample.fuelCellGenerationState ?? ""));
-    return [{ sample, at, start, end, watts, generating, reliable, rollup }];
+    // Only recorded power coverage can establish sustained generation or silence.
+    const coverage = reading.coverageSource === "power" ? reading.coverageSeconds : null;
+    return [{ at, start, end, coverage, generating, reliable, rollup }];
   }).sort((a, b) => a.at - b.at);
   for (let index = 0; index < readings.length; index += 1) {
     const reading = readings[index]!;
@@ -187,10 +182,9 @@ export function inferAwayFuelCell(
     }
     if (!reading.reliable) continue;
     if (reading.rollup) {
-      const coverage = finiteNumberOrNull(reading.sample.powerCoverageSeconds?.fuelCellPowerW);
-      const duration = (reading.end - reading.start) / 1000;
-      if (coverage !== null && duration > 0 && duration <= 1_800 && coverage > 0) {
-        intervals.push({ startMs: reading.start, endMs: reading.end, coverage: Math.min(1, coverage / duration), generating: reading.generating });
+      if (reading.coverage) {
+        intervals.push({ startMs: reading.start, endMs: reading.end,
+          coverage: reading.coverage / reading.rollup.durationSeconds, generating: reading.generating });
       }
     } else {
       const next = readings[index + 1];

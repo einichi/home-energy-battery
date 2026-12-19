@@ -8,9 +8,7 @@ import {
   buildBatteryLearningModel,
   cleanBatteryLearningModel,
 } from "../domain/battery-learning.js";
-import { demandDayCoverage, type DemandDay } from "../domain/demand-forecast.js";
-import { halfHourIndex, localDayKey } from "../domain/time.js";
-import { finiteNumberOrNull } from "../domain/numbers.js";
+import { addDemandSample, demandDay, demandProfileDays, type DemandDay, type DemandIndex } from "../domain/demand-history.js";
 
 interface AdaptiveHistoryEvent {
   at: string;
@@ -31,18 +29,9 @@ interface AdaptiveHistoryPort {
   recordEvent(event: Record<string, unknown>): boolean;
 }
 
-interface DemandProfileAccumulator {
-  weightedSums: number[];
-  coverageSeconds: number[];
-}
-
-interface DemandProfileIndex {
-  days: Record<string, DemandProfileAccumulator>;
-}
-
 interface DemandProfileCache {
   loadedAt: number;
-  index: DemandProfileIndex;
+  index: DemandIndex;
   days: DemandDay[];
   positions: Map<string, number>;
   dirtyDays: Set<string>;
@@ -72,7 +61,7 @@ export function createAdaptiveHistoryService(
   function historySample(sample: HistorySample): TimedHistorySample | null {
     if (typeof sample.timestamp !== "string") return null;
     const compact: Record<string, unknown> = { timestamp: sample.timestamp };
-    let hasMetric = false;
+    let hasMetric = Object.keys(sample.intervalAveragePowerW ?? {}).length > 0;
     for (const key of [
       "stateOfChargePercent", "batteryPowerW", "solarPowerW", "branchDemandW",
       "fuelCellPowerW", "fuelCellGenerationState", "fuelCellHotWaterLevel", "fuelCellDataQuality", "fuelCellSourceHost", "fuelCellSourceHosts",
@@ -199,53 +188,10 @@ export function createAdaptiveHistoryService(
     return model;
   }
 
-  function emptyDemandProfileIndex(): DemandProfileIndex {
-    return { days: {} };
-  }
-
-  function addDemandSample(index: DemandProfileIndex, sample: HistorySample): string | null {
-    const demand = finiteNumberOrNull(sample.intervalAveragePowerW?.branchDemandW ?? sample.branchDemandW);
-    const time = new Date(sample.timestamp ?? "");
-    if (demand === null || Number.isNaN(time.getTime())) return null;
-    const key = localDayKey(time);
-    const bucket = halfHourIndex(time);
-    const day = index.days[key] ?? { weightedSums: Array(48).fill(0), coverageSeconds: Array(48).fill(0) };
-    const coverageSeconds = Math.min(1800, Math.max(0,
-      Number(sample.powerCoverageSeconds?.branchDemandW
-        ?? sample.coverageSeconds?.branchDemandKwh
-        ?? sample.expectedIntervalSeconds
-        ?? 0),
-    ));
-    if (!(coverageSeconds > 0)) return null;
-    const availableSeconds = Math.max(0, 1800 - Number(day.coverageSeconds[bucket] ?? 0));
-    const appliedSeconds = Math.min(coverageSeconds, availableSeconds);
-    if (!(appliedSeconds > 0)) return null;
-    day.weightedSums[bucket] = Number(day.weightedSums[bucket] ?? 0) + demand * appliedSeconds;
-    day.coverageSeconds[bucket] = Number(day.coverageSeconds[bucket] ?? 0) + appliedSeconds;
-    index.days[key] = day;
-    return key;
-  }
-
-  function demandProfileDays(index: DemandProfileIndex): DemandDay[] {
-    return Object.entries(index.days).map(([key, day]) => {
-      const values = new Map<number, number>();
-      const coverageByBucket = new Map<number, number>();
-      for (let bucket = 0; bucket < 48; bucket += 1) {
-        const seconds = Number(day.coverageSeconds[bucket] ?? 0);
-        const weightedSum = Number(day.weightedSums[bucket] ?? 0);
-        if (seconds > 0 && Number.isFinite(weightedSum)) {
-          values.set(bucket, weightedSum / seconds);
-          coverageByBucket.set(bucket, Math.min(1800, seconds));
-        }
-      }
-      return { key, date: new Date(`${key}T00:00:00`), ...demandDayCoverage(coverageByBucket), coverageByBucket, values };
-    }).filter((day) => !Number.isNaN(day.date.getTime()));
-  }
-
   async function refreshDemandProfile(): Promise<DemandDay[]> {
     const endMs = Date.now();
     const startMs = endMs - seasonalLookbackYears * 366 * MILLISECONDS_PER_DAY;
-    const index = emptyDemandProfileIndex();
+    const index: DemandIndex = new Map();
     for (const sample of historyStore.querySamples(startMs, endMs, { resolution: "interval" })) addDemandSample(index, sample);
     const days = demandProfileDays(index);
     demandProfileCache = {
@@ -260,8 +206,7 @@ export function createAdaptiveHistoryService(
     if (demandProfileCache && Date.now() - demandProfileCache.loadedAt < Math.max(cacheMs, 60_000)) {
       const cached = demandProfileCache;
       for (const key of cached.dirtyDays) {
-        const day = demandProfileDays({ days: { [key]: cached.index.days[key]! } })[0];
-        if (!day) continue;
+        const day = demandDay(key, cached.index.get(key)!);
         const position = cached.positions.get(key);
         if (position === undefined) {
           cached.positions.set(key, cached.days.length);

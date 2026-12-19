@@ -350,3 +350,11 @@ test("a quiet Away trip with today's tariffs charges through the evening instead
   assert.ok(plan.windows[1]!.storedAtStartKwh > 0, "the battery reaches the next discounted window with energy remaining");
   assert.ok(plan.plannedChargeKwh > 1.385, "the previous 1.385 kWh midday budget was insufficient");
 });
+
+test("energy coverage alone cannot confirm a quiet Away cycle", () => {
+  const data = quiet().map((sample) => ({ ...sample, powerCoverageSeconds: undefined,
+    coverageSeconds: { fuelCellKwh: 1800 }, expectedIntervalSeconds: 1800 }));
+  const evidence = inferAwayFuelCell(period, config.fuelCellPrimaryHost, data, new Date(start + 24 * hour));
+  assert.equal(evidence.coveragePercent, 0);
+  assert.equal(evidence.regime, "uncertain");
+});

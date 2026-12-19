@@ -94,7 +94,7 @@ export function buildAdaptiveChargingPlan({
   }
   const initialStoredKwh = capacityKwh * soc / 100;
   const dischargeFloorKwh = capacityKwh * Math.max(0, dischargeLimit) / 100;
-  const calibration = learnedSolarFactor(samples, historicalWeather, config);
+  const calibration = learnedSolarFactor(samples, historicalWeather, config, now.getTime());
   const forecastAccuracy = state.solarForecastAccuracy ?? {
     learned: false,
     sampleCount: 0,

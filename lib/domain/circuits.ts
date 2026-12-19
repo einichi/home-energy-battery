@@ -1,3 +1,5 @@
+import { integratePower } from "./history-measurements.js";
+import { finiteNumberOrNull } from "./numbers.js";
 import { COUNTER_POLICIES, cumulativeCounterDeltaResult, finiteCounterMap } from "../counter-utils.js";
 import type { HistorySample, TimeRange } from "../contracts/history.js";
 
@@ -57,8 +59,8 @@ function circuitKwhForSample(
   previousSample: CircuitSample | undefined,
   range: TimeRange,
 ): number {
-  const direct = Number(sample.circuitEnergyKwh?.[channel]);
-  if (Number.isFinite(direct)) return direct * intervalOverlapFraction(sample, `circuit:${channel}`, previousSample, range, false);
+  const direct = finiteNumberOrNull(sample.circuitEnergyKwh?.[channel]);
+  if (direct !== null) return direct * intervalOverlapFraction(sample, `circuit:${channel}`, previousSample, range, false);
   const elapsedSeconds = previousSample?.timestamp && sample.timestamp
     ? Math.max(0, (new Date(sample.timestamp).getTime() - new Date(previousSample.timestamp).getTime()) / 1000)
     : null;
@@ -68,19 +70,8 @@ function circuitKwhForSample(
     elapsedSeconds,
   );
   if (cumulative !== null) return cumulative * intervalOverlapFraction(sample, `circuit:${channel}`, previousSample, range, false);
-  if (!previousSample?.timestamp || !sample.timestamp) return 0;
-  const watts = Number(sample.circuitPowerW?.[channel]);
-  const previousWatts = Number(previousSample.circuitPowerW?.[channel]);
-  if (!Number.isFinite(watts) || !Number.isFinite(previousWatts)) return 0;
-  const elapsedMs = new Date(sample.timestamp).getTime() - new Date(previousSample.timestamp).getTime();
-  const expectedSeconds = Number(sample.expectedIntervalSeconds);
-  const maximumGapMs = Number.isFinite(expectedSeconds)
-    ? Math.max(90_000, Math.min(2 * 60 * 60_000, expectedSeconds * 2.5 * 1000))
-    : 35 * 60_000;
-  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0 || elapsedMs > maximumGapMs) return 0;
-  const averageWatts = (Math.max(0, watts) + Math.max(0, previousWatts)) / 2;
-  return elapsedMs / 3_600_000 * averageWatts / 1000
-    * intervalOverlapFraction(sample, `circuit:${channel}`, previousSample, range);
+  const power = integratePower(sample, previousSample, sample.circuitPowerW?.[channel], previousSample?.circuitPowerW?.[channel]);
+  return power ? power.value * intervalOverlapFraction(sample, `circuit:${channel}`, previousSample, range) : 0;
 }
 
 export function summarizeCircuits(

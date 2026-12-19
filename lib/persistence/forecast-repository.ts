@@ -1,3 +1,5 @@
+import { energyMeasurement } from "../domain/history-measurements.js";
+import { finiteNumberOrNull as finite } from "../domain/numbers.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { HistorySample } from "../contracts/history.js";
 import type { DailySolarForecastIssue } from "../domain/solar-forecast.js";
@@ -11,12 +13,6 @@ export interface ForecastRepositoryDependencies {
   database(): DatabaseSync;
   intervalSamples(startMs: number, endMs: number): HistorySample[];
   solarForecastMinimumCoverageRatio: number;
-}
-
-function finite(value: unknown): number | null {
-  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
 }
 
 function parseJson<T>(text: unknown, fallback: T): T {
@@ -111,13 +107,11 @@ export function createForecastRepository(dependencies: ForecastRepositoryDepende
       let hasActual = false;
       for (const row of rows) {
         const payload = parseJson(row.payload_json, {} as HistorySample);
-        const actual = finite(payload.solarGenerationKwh);
-        const coverage = finite(payload.coverageSeconds?.solarGenerationKwh);
-        if (actual !== null) {
-          actualKwh += actual;
-          hasActual = true;
-        }
-        if (coverage !== null) coverageSeconds += coverage;
+        const reading = energyMeasurement(payload, "solarGenerationKwh");
+        if (!reading?.coverageSeconds) continue;
+        actualKwh += reading.kwh;
+        hasActual = true;
+        coverageSeconds += reading.coverageSeconds;
       }
       const requiredCoverage = (Number(day.period_end_ms) - Number(day.period_start_ms))
         / 1000 * SOLAR_FORECAST_MIN_COVERAGE_RATIO;
@@ -300,17 +294,11 @@ export function createForecastRepository(dependencies: ForecastRepositoryDepende
         let coverageSeconds = 0;
         let cursorMs = startMs;
         for (const sample of dependencies.intervalSamples(startMs, endMs)) {
-          const intervalStart = timestampMs(sample.rollupStart);
-          const intervalEnd = timestampMs(sample.rollupEnd);
-          const value = finite(sample.fuelCellKwh);
-          const measuredSeconds = finite(sample.coverageSeconds?.fuelCellKwh);
-          if (intervalStart === null || intervalEnd === null || intervalEnd <= intervalStart || value === null || measuredSeconds === null) continue;
-          const overlapMs = Math.max(0, Math.min(endMs, intervalEnd) - Math.max(cursorMs, intervalStart));
-          if (!overlapMs) continue;
-          const fraction = overlapMs / (intervalEnd - intervalStart);
-          actualKwh += value * fraction;
-          coverageSeconds += Math.min(measuredSeconds, (intervalEnd - intervalStart) / 1000) * fraction;
-          cursorMs = intervalEnd;
+          const reading = energyMeasurement(sample, "fuelCellKwh", cursorMs, endMs);
+          if (!reading?.coverageSeconds) continue;
+          actualKwh += reading.kwh;
+          coverageSeconds += reading.coverageSeconds;
+          cursorMs = reading.endMs;
         }
         result = { actualKwh, coverageSeconds };
         intervalResults.set(intervalKey, result);

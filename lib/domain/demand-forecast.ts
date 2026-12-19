@@ -1,3 +1,6 @@
+import { addDemandSample, demandDayCoverage, demandProfileDays, type DemandDay, type DemandIndex } from "./demand-history.js";
+import { accumulatePower, powerMeasurement, type PowerBucket, type PowerSample } from "./history-measurements.js";
+export { demandDayCoverage, type DemandDay } from "./demand-history.js";
 import { finiteNumberOrNull } from "./numbers.js";
 import { median, percentile, weightedMedian } from "./statistics.js";
 import { halfHourIndex, isAwayAt, localDayKey, MILLISECONDS_PER_DAY } from "./time.js";
@@ -15,40 +18,11 @@ const FUEL_CELL_HOT_WATER_HORIZON_MS = 6 * 60 * 60_000;
 
 type Occupancy = "all" | "home" | "away";
 
-export interface DemandSample {
+export interface DemandSample extends PowerSample {
   timestamp: string;
-  rollupStart?: string;
-  rollupEnd?: string;
-  branchDemandW?: unknown;
-  fuelCellPowerW?: unknown;
   fuelCellGenerationState?: unknown;
   fuelCellHotWaterLevel?: unknown;
-  intervalAveragePowerW?: { branchDemandW?: unknown; fuelCellPowerW?: unknown };
-  powerCoverageSeconds?: { branchDemandW?: unknown; fuelCellPowerW?: unknown };
-  coverageSeconds?: { branchDemandKwh?: unknown };
-  expectedIntervalSeconds?: unknown;
   stateOfChargePercent?: unknown;
-  solarPowerW?: unknown;
-}
-
-interface DemandBucketAccumulator {
-  weightedSum: number;
-  coverageSeconds: number;
-}
-
-interface RawDemandDay {
-  key: string;
-  date: Date;
-  buckets: Map<number, DemandBucketAccumulator>;
-}
-
-export interface DemandDay {
-  key: string;
-  date: Date;
-  values: Map<number, number>;
-  coverageByBucket?: Map<number, number>;
-  coverage: number;
-  daytimeCoverage: number;
 }
 
 interface ScoredDemandDay extends DemandDay {
@@ -85,21 +59,6 @@ interface FuelCellForecastOptions {
   awayFuelCell?: AwayFuelCellEvidence | null;
   /** Offline comparison against the previous occupancy-only forecast. */
   awayRegimeInference?: boolean;
-}
-
-
-export function demandDayCoverage(coverageByBucket: ReadonlyMap<number, number>) {
-  const seconds = [...coverageByBucket.values()].reduce(
-    (sum, value) => sum + Math.min(1800, Number(value) || 0),
-    0,
-  );
-  const daytimeSeconds = [...coverageByBucket]
-    .filter(([bucket]) => bucket >= 12 && bucket < 36)
-    .reduce((sum, [, value]) => sum + Math.min(1800, Number(value) || 0), 0);
-  return {
-    coverage: seconds / (48 * 1800),
-    daytimeCoverage: daytimeSeconds / (24 * 1800),
-  };
 }
 
 
@@ -145,49 +104,12 @@ export function aggregateDemandDays(
   samples: readonly DemandSample[],
   { awayPeriods = [], occupancy = "all" }: Pick<DemandOptions, "awayPeriods" | "occupancy"> = {},
 ): DemandDay[] {
-  const days = new Map<string, RawDemandDay>();
-  for (const sample of samples) {
-    const demand = finiteNumberOrNull(sample.intervalAveragePowerW?.branchDemandW ?? sample.branchDemandW);
-    const time = new Date(sample.timestamp);
-    if (demand === null || Number.isNaN(time.getTime())) continue;
-    const away = isAwayAt(time.getTime(), awayPeriods);
-    if ((occupancy === "away" && !away) || (occupancy === "home" && away)) continue;
-    const key = localDayKey(time);
-    if (!days.has(key)) days.set(key, { key, date: new Date(time.getFullYear(), time.getMonth(), time.getDate()), buckets: new Map() });
-    const day = days.get(key)!;
-    const index = halfHourIndex(time);
-    const seconds = Math.min(1800, Math.max(0,
-      Number(sample.powerCoverageSeconds?.branchDemandW
-        ?? sample.coverageSeconds?.branchDemandKwh
-        ?? sample.expectedIntervalSeconds
-        ?? 0),
-    ));
-    if (!(seconds > 0)) continue;
-    const bucket = day.buckets.get(index) ?? { weightedSum: 0, coverageSeconds: 0 };
-    // Only apply the coverage seconds still available in this bucket so the
-    // weighted sum and the denominator stay consistent (no double-counting when
-    // duplicate/DST samples push past 1800s).
-    const appliedSeconds = Math.min(seconds, Math.max(0, 1800 - bucket.coverageSeconds));
-    if (appliedSeconds <= 0) continue;
-    bucket.weightedSum += demand * appliedSeconds;
-    bucket.coverageSeconds += appliedSeconds;
-    day.buckets.set(index, bucket);
-  }
-  return [...days.values()].map((day) => {
-    const coverageByBucket = new Map(
-      [...day.buckets].map(([index, bucket]) => [index, bucket.coverageSeconds]),
-    );
-    return {
-      ...day,
-      ...demandDayCoverage(coverageByBucket),
-      coverageByBucket,
-      values: new Map([...day.buckets].map(
-        ([index, bucket]) => [index, bucket.weightedSum / bucket.coverageSeconds],
-      )),
-    };
-  }).filter((day) => day.values.size > 0);
+  const index: DemandIndex = new Map();
+  const include = occupancy === "all" ? undefined
+    : (at: number) => isAwayAt(at, awayPeriods) === (occupancy === "away");
+  for (const sample of samples) addDemandSample(index, sample, include);
+  return demandProfileDays(index);
 }
-
 
 export function monthDistance(left: Date, right: Date): number {
   const raw = Math.abs(left.getMonth() - right.getMonth());
@@ -242,20 +164,16 @@ export function buildFuelCellGenerationModel(
     return observation && at - observation.at <= FUEL_CELL_HOT_WATER_MAX_AGE_MS ? observation.level : null;
   };
   const recentHotWaterLevel = hotWaterAt(nowMs);
-  const powerSamples = samples.flatMap((sample): Array<{ date: Date; watts: number; state: unknown; coverageSeconds: number | null }> => {
-    const date = new Date(sample.timestamp);
-    const watts = finiteNumberOrNull(sample.intervalAveragePowerW?.fuelCellPowerW ?? sample.fuelCellPowerW);
-    const coverage = finiteNumberOrNull(sample.powerCoverageSeconds?.fuelCellPowerW ?? sample.expectedIntervalSeconds);
-    const rollupEnd = sample.rollupEnd === undefined ? null : Date.parse(sample.rollupEnd);
-    return Number.isNaN(date.getTime()) || date.getTime() > nowMs
-      || (rollupEnd !== null && (!Number.isFinite(rollupEnd) || rollupEnd > nowMs)) || watts === null
-      ? []
-      : [{ date, watts, state: sample.fuelCellGenerationState ?? null, coverageSeconds: coverage }];
-  }).sort((left, right) => left.date.getTime() - right.date.getTime());
+  const powerSamples = samples.flatMap((sample) => {
+    const reading = powerMeasurement(sample, "fuelCellPowerW", nowMs);
+    if (!reading || reading.coverageSeconds === 0 || (reading.rollup && !reading.coverageSeconds)) return [];
+    return [{ date: new Date(reading.bucketMs), observedMs: reading.observedMs, watts: reading.watts,
+      state: sample.fuelCellGenerationState ?? null, coverageSeconds: reading.coverageSeconds }];
+  }).sort((left, right) => left.observedMs - right.observedMs);
   type FuelCellDay = {
     key: string;
     date: Date;
-    buckets: Map<number, { sum: number; coverage: number; count: number; states: Map<unknown, number> }>;
+    buckets: Map<number, PowerBucket & { states: Map<unknown, number> }>;
   };
   const days = new Map<string, FuelCellDay>();
   for (let sampleIndex = 0; sampleIndex < powerSamples.length; sampleIndex += 1) {
@@ -267,16 +185,11 @@ export function buildFuelCellGenerationModel(
       buckets: new Map(),
     };
     const bucketIndex = halfHourIndex(sample.date);
-    const bucket = day.buckets.get(bucketIndex) ?? { sum: 0, coverage: 0, count: 0, states: new Map() };
+    const bucket = day.buckets.get(bucketIndex) ?? { wattSeconds: 0, coverageSeconds: 0, states: new Map() };
     const prior = powerSamples[sampleIndex - 1];
     const inferredGap = prior && localDayKey(prior.date) === key && halfHourIndex(prior.date) === bucketIndex
-      ? Math.min(90, (sample.date.getTime() - prior.date.getTime()) / 1000) : 1;
-    const seconds = Math.min(1800, Math.max(0, sample.coverageSeconds ?? inferredGap));
-    if (seconds <= 0) continue;
-    const appliedSeconds = Math.min(seconds, 1800 - bucket.coverage);
-    bucket.sum += Math.max(0, sample.watts) * appliedSeconds;
-    bucket.coverage += appliedSeconds;
-    bucket.count += 1;
+      ? Math.min(90, (sample.observedMs - prior.observedMs) / 1000) : 1;
+    if (!accumulatePower(bucket, sample.watts, sample.coverageSeconds ?? inferredGap)) continue;
     if (sample.state) bucket.states.set(sample.state, Number(bucket.states.get(sample.state) ?? 0) + 1);
     day.buckets.set(bucketIndex, bucket);
     days.set(key, day);
@@ -285,7 +198,7 @@ export function buildFuelCellGenerationModel(
     ...day,
     temperatureC: finiteNumberOrNull(temperatureByDay.get(day.key)),
     values: new Map([...day.buckets].map(([index, bucket]) => [index, {
-      watts: bucket.coverage > 0 ? bucket.sum / bucket.coverage : bucket.sum / bucket.count,
+      watts: bucket.wattSeconds / bucket.coverageSeconds,
       state: [...bucket.states].sort((left, right) => right[1] - left[1])[0]?.[0] ?? null,
       away: isAwayAt(demandDayBucketMidpoint(day, index), awayPeriods),
     }])),

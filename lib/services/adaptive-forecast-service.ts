@@ -286,7 +286,7 @@ export function createAdaptiveForecastService(dependencies: AdaptiveForecastDepe
       try {
         dependencies.history.settleSolarForecastOutcomes(now);
         const samples = await dependencies.readHistory(now);
-        const calibration = learnedSolarFactor(samples, dependencies.history.historicalWeather(), config);
+        const calibration = learnedSolarFactor(samples, dependencies.history.historicalWeather(), config, now.getTime());
         const accuracy = dependencies.history.solarForecastAccuracy();
         dependencies.history.recordSolarForecastIssues(
           dailySolarForecastIssues(state.forecast, config, calibration, accuracy),

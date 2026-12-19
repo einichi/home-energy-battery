@@ -1,3 +1,4 @@
+import { energyMeasurement, integratePower } from "./history-measurements.js";
 import { intervalOverlapFraction, summarizeCircuits } from "./circuits.js";
 import { DEFAULT_CONFIG, configNumber } from "./configuration.js";
 import { finiteNumberOrNull } from "./numbers.js";
@@ -66,19 +67,9 @@ export function samplePowerKwh(
 ): number {
   const direct = finiteNumberOrNull(sample[directKey]);
   if (Number.isFinite(direct)) return Number(direct) * intervalOverlapFraction(sample, directKey, previousSample ?? undefined, range, false);
-  if (!previousSample?.timestamp || !sample?.timestamp) return 0;
-  const watts = finiteNumberOrNull(sample[wattsKey]);
-  const previousWatts = finiteNumberOrNull(previousSample[wattsKey]);
-  if (watts === null || previousWatts === null) return 0;
-  const elapsedMs = new Date(sample.timestamp).getTime() - new Date(previousSample.timestamp).getTime();
-  const expectedSeconds = Number(sample.expectedIntervalSeconds);
-  const maximumGapMs = Number.isFinite(expectedSeconds)
-    ? Math.max(90_000, Math.min(2 * 60 * 60_000, expectedSeconds * 2.5 * 1000))
-    : 35 * 60_000;
-  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0 || elapsedMs > maximumGapMs) return 0;
-  const averageWatts = (Math.max(0, convertWatts(watts)) + Math.max(0, convertWatts(previousWatts))) / 2;
-  return elapsedMs / 3_600_000 * averageWatts / 1000
-    * intervalOverlapFraction(sample, directKey, previousSample ?? undefined, range);
+  const power = integratePower(sample, previousSample, sample[wattsKey], previousSample?.[wattsKey],
+    (watts) => Math.max(0, convertWatts(watts)));
+  return power ? power.value * intervalOverlapFraction(sample, directKey, previousSample ?? undefined, range) : 0;
 }
 
 
@@ -89,15 +80,7 @@ export function hasPowerSample(
   previousSample: HistorySample | null | undefined,
 ): boolean {
   if (Number.isFinite(finiteNumberOrNull(sample?.[directKey]))) return true;
-  if (!previousSample?.timestamp || !sample?.timestamp) return false;
-  if (!Number.isFinite(finiteNumberOrNull(sample?.[wattsKey]))
-    || !Number.isFinite(finiteNumberOrNull(previousSample?.[wattsKey]))) return false;
-  const elapsedMs = new Date(sample.timestamp).getTime() - new Date(previousSample.timestamp).getTime();
-  const expectedSeconds = Number(sample.expectedIntervalSeconds);
-  const maximumGapMs = Number.isFinite(expectedSeconds)
-    ? Math.max(90_000, Math.min(2 * 60 * 60_000, expectedSeconds * 2.5 * 1000))
-    : 35 * 60_000;
-  return Number.isFinite(elapsedMs) && elapsedMs > 0 && elapsedMs <= maximumGapMs;
+  return integratePower(sample, previousSample, sample[wattsKey], previousSample?.[wattsKey]) !== null;
 }
 
 
@@ -110,6 +93,14 @@ export function energyMetricQuality(
   let coverageSeconds = 0;
   for (let index = 0; index < samples.length; index += 1) {
     const sample = samples[index];
+    if (sample.rollupStart || sample.rollupEnd) {
+      const reading = energyMeasurement(sample, key, range.startMs, range.endMs);
+      if (reading) {
+        coverageSeconds += reading.coverageSeconds;
+        if (reading.quality !== "unknown") qualities.add(reading.quality);
+      }
+      continue;
+    }
     const previous = samples[index - 1];
     const fraction = intervalOverlapFraction(sample, key, previous, range, false);
     const seconds = Number(sample.coverageSeconds?.[key]);

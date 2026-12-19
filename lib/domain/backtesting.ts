@@ -1,3 +1,5 @@
+import { energyMeasurement, rollupInterval } from "./history-measurements.js";
+import { finiteNumberOrNull as finite } from "./numbers.js";
 import type { ApplicationConfig } from "../contracts/configuration.js";
 import type { BacktestCaseInput, BacktestOutcome } from "../contracts/backtesting.js";
 import type { HistorySample } from "../contracts/history.js";
@@ -5,18 +7,12 @@ import type { AdaptivePlan } from "./adaptive-state.js";
 import { rateForTimestamp } from "./tariffs.js";
 import { adaptiveChargingWindowSolarOpportunity } from "./adaptive-control/solar.js";
 
-export const BACKTEST_ENGINE_VERSION = 2;
+export const BACKTEST_ENGINE_VERSION = 3;
 export const CURRENT_BACKTEST_MODEL = Object.freeze({
   id: "adaptive-planner",
   version: "4",
   label: "Current Adaptive Charging planner",
 });
-
-function finite(value: unknown): number | null {
-  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
 
 function energy(samples: HistorySample[], key: keyof HistorySample): number | null {
   const values = samples.map((sample) => finite(sample[key])).filter((value): value is number => value !== null);
@@ -91,23 +87,19 @@ function actualGridCost(samples: HistorySample[], config: Pick<ApplicationConfig
 }
 
 function overlapFraction(sample: HistorySample, start: string, end: string): number {
-  const sampleStart = new Date(sample.rollupStart ?? sample.timestamp ?? "").getTime();
-  const sampleEnd = new Date(sample.rollupEnd ?? sample.timestamp ?? "").getTime();
-  const slotStart = new Date(start).getTime();
-  const slotEnd = new Date(end).getTime();
-  const duration = sampleEnd - sampleStart;
-  if (![sampleStart, sampleEnd, slotStart, slotEnd].every(Number.isFinite) || duration <= 0) return 0;
-  return Math.max(0, Math.min(sampleEnd, slotEnd) - Math.max(sampleStart, slotStart)) / duration;
+  const interval = rollupInterval(sample);
+  if (!interval) return 0;
+  const overlap = Math.min(interval.endMs, Date.parse(end)) - Math.max(interval.startMs, Date.parse(start));
+  return overlap > 0 ? overlap / (interval.endMs - interval.startMs) : 0;
 }
 
 function clipSample(sample: HistorySample, start: string, end: string): HistorySample | null {
-  const startMs = new Date(sample.rollupStart ?? sample.timestamp ?? "").getTime();
-  const endMs = new Date(sample.rollupEnd ?? sample.timestamp ?? "").getTime();
-  const clipStart = Math.max(startMs, new Date(start).getTime());
-  const clipEnd = Math.min(endMs, new Date(end).getTime());
-  const duration = endMs - startMs;
-  if (![startMs, endMs, clipStart, clipEnd].every(Number.isFinite) || duration <= 0 || clipEnd <= clipStart) return null;
-  const fraction = (clipEnd - clipStart) / duration;
+  const interval = rollupInterval(sample);
+  if (!interval) return null;
+  const { startMs, endMs } = interval;
+  const clipStart = Math.max(startMs, Date.parse(start));
+  const clipEnd = Math.min(endMs, Date.parse(end));
+  if (!(clipEnd > clipStart)) return null;
   const clipped = { ...sample, rollupStart: new Date(clipStart).toISOString(), rollupEnd: new Date(clipEnd).toISOString() } as HistorySample;
   if (clipStart > startMs) delete clipped.startStateOfChargePercent;
   if (clipEnd < endMs) delete clipped.endStateOfChargePercent;
@@ -117,17 +109,15 @@ function clipSample(sample: HistorySample, start: string, end: string): HistoryS
     const observedAt = new Date(sample.timestamp ?? "").getTime();
     if (!Number.isFinite(observedAt) || observedAt < clipStart || observedAt > clipEnd) delete clipped.endStateOfChargePercent;
   }
+  clipped.coverageSeconds = {};
   for (const key of ["branchDemandKwh", "solarGenerationKwh", "fuelCellKwh", "gridImportKwh"] as const) {
-    const value = finite(sample[key]);
-    if (value !== null) (clipped as Record<string, unknown>)[key] = value * fraction;
-  }
-  if (sample.coverageSeconds) {
-    const coverage: Record<string, number> = {};
-    for (const [key, raw] of Object.entries(sample.coverageSeconds)) {
-      const seconds = finite(raw) ?? 0;
-      coverage[key] = Math.min((clipEnd - clipStart) / 1000, seconds * fraction);
+    const reading = energyMeasurement(sample, key, clipStart, clipEnd);
+    if (!reading?.coverageSeconds) {
+      delete clipped[key];
+      continue;
     }
-    clipped.coverageSeconds = coverage;
+    clipped[key] = reading.kwh;
+    clipped.coverageSeconds[key] = reading.coverageSeconds;
   }
   return clipped;
 }

@@ -1,3 +1,4 @@
+import { accumulatePower, localBucketStart, powerMeasurement, type PowerBucket, type PowerSample } from "./history-measurements.js";
 import type { ApplicationConfig } from "../contracts/configuration.js";
 import { median } from "./statistics.js";
 import { localDayKey } from "./time.js";
@@ -76,9 +77,8 @@ export interface DailySolarForecastIssue {
   calibration: Pick<SolarCalibration, "learned" | "validDays" | "factor">;
 }
 
-interface SolarHistorySample {
+interface SolarHistorySample extends PowerSample {
   timestamp: DateInput;
-  solarPowerW?: unknown;
 }
 
 interface WeatherHourInput {
@@ -225,16 +225,33 @@ export function learnedSolarFactor(
   samples: readonly SolarHistorySample[],
   historicalWeather: readonly WeatherHourInput[],
   config: SolarConfiguration,
+  asOfMs = Infinity,
 ): SolarCalibration {
   const weatherByHour = new Map<number, WeatherHourInput>(historicalWeather.map((hour) => [
     Math.floor(new Date(hour.timestamp ?? hour.time ?? Number.NaN).getTime() / 3_600_000),
     hour,
   ]));
-  const daily = new Map<string, CalibrationDay>();
+  // One factor per half hour keeps a burst of raw readings from outweighing
+  // rolled-up days. Readings without coverage are a fallback for legacy history.
+  const buckets = new Map<number, PowerBucket & { pointSum: number; pointCount: number }>();
   for (const sample of samples) {
-    const solarW = Number(sample.solarPowerW);
-    const time = new Date(sample.timestamp);
-    if (!Number.isFinite(solarW) || Number.isNaN(time.getTime())) continue;
+    const reading = powerMeasurement(sample, "solarPowerW", asOfMs);
+    if (!reading || reading.coverageSeconds === 0 || (reading.rollup && !reading.coverageSeconds)) continue;
+    const start = localBucketStart(reading.bucketMs, "interval");
+    const bucket = buckets.get(start) ?? { wattSeconds: 0, coverageSeconds: 0, pointSum: 0, pointCount: 0 };
+    if (reading.coverageSeconds === null) {
+      bucket.pointSum += reading.watts;
+      bucket.pointCount++;
+    } else {
+      accumulatePower(bucket, reading.watts, reading.coverageSeconds);
+    }
+    buckets.set(start, bucket);
+  }
+  const daily = new Map<string, CalibrationDay>();
+  for (const [start, bucket] of buckets) {
+    const solarW = bucket.coverageSeconds > 0
+      ? bucket.wattSeconds / bucket.coverageSeconds : bucket.pointSum / bucket.pointCount;
+    const time = new Date(start);
     const weather = weatherByHour.get(Math.floor(time.getTime() / 3_600_000) + 1);
     const irradiance = Number(weather?.tiltedIrradianceWm2);
     if (!Number.isFinite(irradiance) || irradiance < 50) continue;
