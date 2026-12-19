@@ -1,3 +1,5 @@
+import { applyAdaptiveChargingTimelineSlot, createWindowSimulation } from "./adaptive-simulation.js";
+export { applyAdaptiveChargingTimelineSlot, applyPredictedBatteryFlow, cumulativeRangeNeeds } from "./adaptive-simulation.js";
 import { finiteNumberOrNull } from "./numbers.js";
 import { rateForTimestamp } from "./tariffs.js";
 import type { ApplicationConfig } from "../contracts/configuration.js";
@@ -5,72 +7,6 @@ import type { AdaptiveChargeSlot, AdaptiveTimelineSlot, AdaptiveTimelineViewEntr
 import { discountedTimelineWindows } from "./adaptive-plan-utils.js";
 import { discountedWindowSolarOpportunity } from "./adaptive-window-policy.js";
 import type { AdaptivePlan, AdaptivePlanWindow } from "./adaptive-state.js";
-
-export function cumulativeRangeNeeds(
-  timeline: readonly AdaptiveTimelineSlot[],
-  startIndex: number,
-  endIndex: number,
-  chargeToStoredRatio = 1,
-  maximumChargeWatts = Number.POSITIVE_INFINITY,
-) {
-  let lowCumulative = 0;
-  let highCumulative = 0;
-  let maximumDeficitKwh = 0;
-  let maximumSurplusKwh = 0;
-  for (let index = startIndex; index < endIndex; index += 1) {
-    const lowNet = Number(timeline[index]?.netKwh ?? 0);
-    const highNet = Number(timeline[index]?.highSolarNetKwh ?? timeline[index]?.netKwh ?? 0);
-    const slot = timeline[index];
-    const durationHours = slot ? Math.max(0, slot.endMs - slot.startMs) / 3_600_000 : 0;
-    const chargeLimit = Number.isFinite(maximumChargeWatts) ? Math.max(0, maximumChargeWatts) * durationHours / 1000 : Number.POSITIVE_INFINITY;
-    lowCumulative += lowNet > 0 ? Math.min(lowNet, chargeLimit) * chargeToStoredRatio : lowNet;
-    highCumulative += highNet > 0 ? Math.min(highNet, chargeLimit) * chargeToStoredRatio : highNet;
-    maximumDeficitKwh = Math.max(maximumDeficitKwh, -lowCumulative);
-    maximumSurplusKwh = Math.max(maximumSurplusKwh, highCumulative);
-  }
-  return { maximumDeficitKwh, maximumSurplusKwh };
-}
-
-
-export function applyPredictedBatteryFlow(
-  storedKwh: number,
-  netKwh: unknown,
-  floorKwh: number,
-  capacityKwh: number,
-  chargeToStoredRatio = 1,
-  maximumChargeKwh = Number.POSITIVE_INFINITY,
-): number {
-  const net = Number(netKwh || 0);
-  const converted = net > 0 ? Math.min(net, Math.max(0, maximumChargeKwh)) * chargeToStoredRatio : net;
-  // Raising a reserve setting does not add energy when SOC is already below it.
-  return Math.max(Math.min(storedKwh, floorKwh), Math.min(capacityKwh, storedKwh + converted));
-}
-
-
-export function applyAdaptiveChargingTimelineSlot(
-  storedKwh: number,
-  slot: Pick<AdaptiveTimelineSlot, "chargeCapacityKwh" | "netKwh" | "startMs" | "endMs">,
-  chargeKwh: unknown,
-  floorKwh: number,
-  capacityKwh: number,
-  chargeToStoredRatio = 1,
-  maximumChargeWatts = Number.POSITIVE_INFINITY,
-): number {
-  const allocatedChargeKwh = Math.max(0, Number(chargeKwh) || 0);
-  const conversion = Math.min(1.5, Math.max(0.5, Number(chargeToStoredRatio) || 1));
-  const slotChargeCapacityKwh = Math.max(0, Number(slot?.chargeCapacityKwh) || 0);
-  const forcedChargeFraction = slotChargeCapacityKwh > 0
-    ? Math.min(1, allocatedChargeKwh / slotChargeCapacityKwh)
-    : 0;
-  const autoNetKwh = Number(slot?.netKwh || 0) * (1 - forcedChargeFraction);
-  const durationHours = Math.max(0, Number(slot.endMs) - Number(slot.startMs)) / 3_600_000;
-  const autoChargeLimitKwh = Number.isFinite(maximumChargeWatts)
-    ? Math.max(0, maximumChargeWatts) * durationHours / 1000 * (1 - forcedChargeFraction)
-    : Number.POSITIVE_INFINITY;
-  const afterAuto = applyPredictedBatteryFlow(storedKwh, autoNetKwh, floorKwh, capacityKwh, conversion, autoChargeLimitKwh);
-  return Math.min(capacityKwh, afterAuto + allocatedChargeKwh * conversion);
-}
-
 
 export function buildAdaptiveChargingTimelineView({
   timeline = [],
@@ -83,6 +19,8 @@ export function buildAdaptiveChargingTimelineView({
   config,
   standbyWindowEnd = null,
   observedSoc,
+  windows = [],
+  initialWindowPeakSocPercent,
 }: {
   timeline?: AdaptiveTimelineSlot[];
   slots?: Partial<AdaptiveChargeSlot>[];
@@ -93,6 +31,8 @@ export function buildAdaptiveChargingTimelineView({
   maximumChargeWatts?: number;
   config?: Pick<ApplicationConfig, "rateBands" | "standardRateYenPerKwh">;
   standbyWindowEnd?: string | null;
+  windows?: Partial<AdaptivePlanWindow>[];
+  initialWindowPeakSocPercent?: number | null;
   observedSoc?: { atMs: number; percent: number };
 }) {
   let storedKwh = Math.max(0, Math.min(capacityKwh, Number(initialStoredKwh)));
@@ -105,9 +45,19 @@ export function buildAdaptiveChargingTimelineView({
     && Number.isFinite(slot.endMs)
     && slot.endMs > slot.startMs);
   const view: AdaptiveTimelineViewEntry[] = [];
-  const solarResponsiveIntervals = new Set(discountedTimelineWindows(timeline)
-    .filter((window) => discountedWindowSolarOpportunity(window.slots))
-    .flatMap((window) => window.slots));
+  const simulations = new Map<AdaptiveTimelineSlot, ReturnType<typeof createWindowSimulation>>();
+  for (const window of discountedTimelineWindows(timeline)) {
+    const target = windows.find((item) => Date.parse(item.start ?? "") === window.configuredStartMs
+      && Date.parse(item.end ?? "") === window.configuredEndMs);
+    const advance = createWindowSimulation({
+      capacityKwh, floorKwh, chargeToStoredRatio, maximumChargeWatts,
+      standbyUntilMs: Date.parse(standbyWindowEnd ?? ""),
+      solarAvailable: discountedWindowSolarOpportunity(window.slots).available,
+      peakSocPercent: window.startIndex === 0 ? initialWindowPeakSocPercent : null,
+      targetSocPercent: target?.targetSocPercent,
+    });
+    for (const slot of window.slots) simulations.set(slot, advance);
+  }
 
   for (const interval of timeline) {
     const intervalDurationMs = Math.max(0, interval.endMs - interval.startMs);
@@ -155,23 +105,15 @@ export function buildAdaptiveChargingTimelineView({
         netKwh: Number(interval.netKwh || 0) * intervalFraction,
         chargeCapacityKwh: Number(interval.chargeCapacityKwh || 0) * intervalFraction,
       };
-      const standbyHold = segmentStartMs < new Date(standbyWindowEnd ?? "").getTime();
-      const chargingSegment = normalizedSlots.some((slot) => slot.continuousWindowCharge
-        && segmentStartMs >= slot.startMs && segmentStartMs < Date.parse(slot.windowEnd ?? slot.end ?? ""));
-      if (standbyHold) segment.netKwh = 0;
-      else if (chargingSegment) segment.netKwh = Math.max(0, Number(segment.netKwh || 0));
-      else if (interval.band && !solarResponsiveIntervals.has(interval)) segment.netKwh = 0;
+      const advance = simulations.get(interval);
       if (observedSoc?.atMs === segmentStartMs) storedKwh = capacityKwh * observedSoc.percent / 100;
       const startingStoredKwh = storedKwh;
-      storedKwh = applyAdaptiveChargingTimelineSlot(
-        storedKwh,
-        segment,
-        plannedChargeKwh,
-        floorKwh,
-        capacityKwh,
-        chargeToStoredRatio,
-        maximumChargeWatts,
-      );
+      // Slot boundaries already split out the forced portion of the interval.
+      const scheduledWatts = plannedChargeKwh * 1000 * 3_600_000 / segmentDurationMs;
+      storedKwh = advance
+        ? advance(storedKwh, segment, plannedChargeKwh, scheduledWatts)
+        : applyAdaptiveChargingTimelineSlot(storedKwh, segment, plannedChargeKwh,
+          floorKwh, capacityKwh, chargeToStoredRatio, maximumChargeWatts);
       const durationHours = segmentDurationMs / 3_600_000;
       const rate = interval.displayRate ?? interval.band ?? (config ? rateForTimestamp(
         config.rateBands,
@@ -205,7 +147,7 @@ export function buildAdaptiveChargingTimelineView({
 
 export function reprojectAdaptiveChargingTimeline(
   plan: Pick<AdaptivePlan, "timeline" | "batteryModel" | "chargePerformance" | "currentSocPercent"
-    | "dischargeLimitPercent" | "fuelCellModel" | "standbyWindowEnd"> & { windows?: Partial<AdaptivePlanWindow>[] },
+    | "dischargeLimitPercent" | "fuelCellModel" | "standbyWindowEnd" | "initialWindowPeakSocPercent"> & { windows?: Partial<AdaptivePlanWindow>[] },
   slots: Partial<AdaptiveChargeSlot>[],
   observedSoc?: { atMs: number; percent: number },
 ) {
@@ -251,6 +193,8 @@ export function reprojectAdaptiveChargingTimeline(
     chargeToStoredRatio,
     maximumChargeWatts,
     standbyWindowEnd: plan.standbyWindowEnd,
+    windows: plan.windows,
+    initialWindowPeakSocPercent: plan.initialWindowPeakSocPercent,
     observedSoc,
   });
 }

@@ -64,6 +64,7 @@ export interface AdaptivePlan {
   expectedEndStoredKwh?: number;
   expectedSunsetSocPercent?: number | null;
   standbyWindowEnd?: string | null;
+  initialWindowPeakSocPercent?: number | null;
   dischargeLimitPercent?: number;
   targetSunset?: string;
   chargePerformance?: { effectiveWatts?: number };

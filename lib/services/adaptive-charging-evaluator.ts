@@ -10,7 +10,8 @@ import type { createAdaptiveHistoryService } from "./adaptive-history-service.js
 import type { createAdaptiveForecastService } from "./adaptive-forecast-service.js";
 import { refreshAdaptivePlan } from "./adaptive-plan-refresh.js";
 import type { PlanSnapshotRecorderInput } from "./adaptive-plan-refresh.js";
-import { ADAPTIVE_CHARGING_SOLAR_WINDOW_DISCHARGE_BUDGET_PERCENT, evaluateAdaptiveSolarHeadroom } from "./adaptive-solar-headroom.js";
+import { SOLAR_WINDOW_DISCHARGE_BUDGET_PERCENT } from "../domain/adaptive-window-policy.js";
+import { evaluateAdaptiveSolarHeadroom } from "./adaptive-solar-headroom.js";
 import { prepareAdaptiveEvaluation } from "./adaptive-evaluation-lifecycle.js";
 import { observeAwayFuelCell } from "./away-fuel-cell-service.js";
 import { stopOrRefreshActiveCharge } from "./adaptive-charge-stop.js";
@@ -653,8 +654,7 @@ export function createAdaptiveChargingEvaluator(dependencies: AdaptiveChargingEv
     } else if (activeDiscountedWindow
       && state.owner !== "adaptiveCharging"
       && solarResponsiveWindow
-      && !slotTargetReached
-      && !activeWindowTargetReached) {
+      && !slotTargetReached) {
       await ensureSolarWindowAuto(state, status, now);
       state.lastResult = {
         ok: true,
@@ -669,7 +669,7 @@ export function createAdaptiveChargingEvaluator(dependencies: AdaptiveChargingEv
         : (slot && slotTargetReached) || activeWindowTargetReached
           ? "The discounted-window SOC target is already reached"
           : solarWindowDischargeBudgetExceeded
-            ? `The solar-window discharge budget of ${ADAPTIVE_CHARGING_SOLAR_WINDOW_DISCHARGE_BUDGET_PERCENT}% SOC was reached`
+            ? `The solar-window discharge budget of ${SOLAR_WINDOW_DISCHARGE_BUDGET_PERCENT}% SOC was reached`
             : "Waiting for the next planned charge in the discounted window";
       await ensureDiscountedWindowStandby(state, status, activeDiscountedWindow.end, reason, now);
       state.lastResult = {

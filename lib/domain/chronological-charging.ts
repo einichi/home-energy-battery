@@ -3,7 +3,7 @@ import type { BatteryChargePowerBand } from "./battery-learning.js";
 import { applyGuardDeliverabilityToTiming, guardDeliverabilityForWindow } from "./guard-deliverability.js";
 import type { GuardWindowOutcome } from "./guard-deliverability.js";
 import { discountedTimelineWindows, mergeAdaptiveChargingSlots } from "./adaptive-plan-utils.js";
-import { applyAdaptiveChargingTimelineSlot, cumulativeRangeNeeds } from "./adaptive-timeline.js";
+import { applyAdaptiveChargingTimelineSlot, createWindowSimulation, cumulativeRangeNeeds } from "./adaptive-simulation.js";
 import type { AdaptiveChargeSlot, AdaptiveTimelineSlot, AdaptiveWindowPlan, ChronologicalPlan } from "./adaptive-planning-types.js";
 import { discountedWindowSolarOpportunity } from "./adaptive-window-policy.js";
 
@@ -20,6 +20,7 @@ export function planChronologicalDiscountedCharging({
   roundTripEfficiency = 1,
   displacedRateYenPerKwh = Number.POSITIVE_INFINITY,
   standbyWindowEnd = null,
+  initialWindowPeakSocPercent,
   windowSummaries = [],
 }: {
   timeline?: AdaptiveTimelineSlot[];
@@ -34,6 +35,7 @@ export function planChronologicalDiscountedCharging({
   roundTripEfficiency?: number;
   displacedRateYenPerKwh?: number;
   standbyWindowEnd?: string | null;
+  initialWindowPeakSocPercent?: number | null;
   windowSummaries?: readonly GuardWindowOutcome[];
 }): ChronologicalPlan {
   const chargeConversion = Math.min(1.5, Math.max(0.5, Number(chargeToStoredRatio) || 1));
@@ -66,37 +68,20 @@ export function planChronologicalDiscountedCharging({
       simulate(cursor, window.startIndex);
       const storedAtStartKwh = storedKwh;
       let windowSchedulingWatts = maximumChargeWatts;
-      const solarResponsiveWindow = discountedWindowSolarOpportunity(window.slots);
-      const simulateWindow = (chargeByIndex: Map<number, number> = new Map()) => {
+      const solarAvailable = discountedWindowSolarOpportunity(window.slots).available;
+      const simulateWindow = (chargeByIndex: Map<number, number>, targetSocPercent?: number) => {
+        const advance = createWindowSimulation({
+          capacityKwh, floorKwh: dischargeFloorKwh, chargeToStoredRatio: chargeConversion,
+          maximumChargeWatts, solarAvailable, targetSocPercent,
+          standbyUntilMs: Date.parse(standbyWindowEnd ?? ""),
+          peakSocPercent: window.startIndex === 0 ? initialWindowPeakSocPercent : null,
+        });
         let projectedStoredKwh = storedKwh;
-        let chargingStarted = false;
         for (let index = window.startIndex; index < window.endIndex; index += 1) {
-          const allocated = chargeByIndex.get(index) ?? 0;
-          // While charging, the controller interrupts grid charging to capture
-          // solar surplus, so keep surplus (clamped >= 0) instead of dropping it;
-          // demand deficits are served by the grid while in charging mode.
-          const slot = timeline[index];
-          const heldInStandby = slot.startMs < new Date(standbyWindowEnd ?? "").getTime();
-          const netKwh = heldInStandby ? 0 : chargingStarted ? Math.max(0, Number(slot.netKwh || 0))
-            : solarResponsiveWindow ? slot.netKwh : 0;
-          projectedStoredKwh = applyAdaptiveChargingTimelineSlot(
-            projectedStoredKwh,
-            {
-              ...slot,
-              netKwh,
-              chargeCapacityKwh: windowSchedulingWatts * (slot.endMs - slot.startMs) / 3_600_000 / 1000,
-            },
-            allocated,
-            dischargeFloorKwh,
-            capacityKwh,
-            chargeConversion,
-            maximumChargeWatts,
-          );
-          if (allocated > 0) chargingStarted = true;
+          projectedStoredKwh = advance(projectedStoredKwh, timeline[index], chargeByIndex.get(index) ?? 0, windowSchedulingWatts);
         }
         return projectedStoredKwh;
       };
-      const noGridStoredKwh = simulateWindow();
       const nextWindow = windows[windowIndex + 1] ?? null;
       const boundaryIndex = nextWindow?.startIndex ?? timeline.length;
       const rangeNeeds = cumulativeRangeNeeds(timeline, window.endIndex, boundaryIndex, chargeConversion, maximumChargeWatts);
@@ -120,12 +105,12 @@ export function planChronologicalDiscountedCharging({
       // efficiency, beats the price the stored energy displaces.
       const economic = !Number.isFinite(displacedRateYenPerKwh)
         || window.yenPerKwh / roundTripEfficiency < displacedRateYenPerKwh;
-      const targetStoredKwh = economic
-        ? Math.min(
-            headroomTargetKwh,
-            baseTargetStoredKwh + Math.max(0, Number(targetBoosts[windowIndex]) || 0),
-          )
-        : noGridStoredKwh;
+      const objectiveKwh = Math.min(headroomTargetKwh,
+        baseTargetStoredKwh + Math.max(0, Number(targetBoosts[windowIndex]) || 0));
+      // An uneconomic window can only target what Auto could supply unaided.
+      const targetStoredKwh = economic ? objectiveKwh : simulateWindow(new Map());
+      const targetSoc = targetStoredKwh / capacityKwh * 100;
+      const noGridStoredKwh = simulateWindow(new Map(), targetSoc);
       const requiredChargeWh = Math.max(0, targetStoredKwh - noGridStoredKwh) * 1000 / chargeConversion;
       const windowDurationMs = Math.max(0, window.endMs - window.startMs);
       const guardDeliverability = guardDeliverabilityForWindow(windowSummaries, {
@@ -161,13 +146,13 @@ export function planChronologicalDiscountedCharging({
       windowSchedulingWatts = timing.schedulingWatts;
       const chargeByIndex = new Map<number, number>();
       let projectedEndKwh = noGridStoredKwh;
-      for (let index = window.endIndex - 1; index >= window.startIndex && projectedEndKwh < targetStoredKwh - 0.0001; index -= 1) {
+      for (let index = window.endIndex - 1; economic && index >= window.startIndex && projectedEndKwh < targetStoredKwh - 0.0001; index -= 1) {
         const slot = timeline[index];
         const slotDurationHours = Math.max(0, slot.endMs - slot.startMs) / 3_600_000;
         const slotCapacityKwh = Math.max(0, windowSchedulingWatts * slotDurationHours / 1000);
         if (!slotCapacityKwh) continue;
         chargeByIndex.set(index, slotCapacityKwh);
-        const fullSlotEndKwh = simulateWindow(chargeByIndex);
+        const fullSlotEndKwh = simulateWindow(chargeByIndex, targetSoc);
         if (fullSlotEndKwh <= projectedEndKwh + 0.0001) {
           chargeByIndex.delete(index);
           continue;
@@ -178,12 +163,12 @@ export function planChronologicalDiscountedCharging({
           for (let iteration = 0; iteration < 24; iteration += 1) {
             const candidate = (low + high) / 2;
             chargeByIndex.set(index, candidate);
-            if (simulateWindow(chargeByIndex) >= targetStoredKwh) high = candidate;
+            if (simulateWindow(chargeByIndex, targetSoc) >= targetStoredKwh) high = candidate;
             else low = candidate;
           }
           chargeByIndex.set(index, high);
         }
-        projectedEndKwh = simulateWindow(chargeByIndex);
+        projectedEndKwh = simulateWindow(chargeByIndex, targetSoc);
       }
 
       for (const [index, allocatedKwh] of chargeByIndex) {
@@ -208,7 +193,7 @@ export function planChronologicalDiscountedCharging({
         });
       }
 
-      storedKwh = simulateWindow(chargeByIndex);
+      storedKwh = simulateWindow(chargeByIndex, targetSoc);
       const predictedEndStoredKwh = storedKwh;
       const windowUnmetStoredKwh = Math.max(0, targetStoredKwh - predictedEndStoredKwh);
       const windowUnmetChargeKwh = windowUnmetStoredKwh / chargeConversion;

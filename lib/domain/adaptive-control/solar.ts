@@ -1,4 +1,5 @@
-import { ADAPTIVE_CHARGING_MIN_SOLAR_WH, ADAPTIVE_CHARGING_MIN_SOLAR_SURPLUS_WH, ADAPTIVE_CHARGING_MIN_SOLAR_SURPLUS_W, ADAPTIVE_CHARGING_SOLAR_HEADROOM_CLEAR_CHECKS, ADAPTIVE_CHARGING_EXPORT_COHERENT_CHECKS, ADAPTIVE_CHARGING_EXPORT_METER_ONLY_CHECKS, ADAPTIVE_CHARGING_EXPORT_THRESHOLD_W, ControlStatus, ExportEvidence, PlanLike, StateLike } from "./shared.js";
+import { discountedWindowSolarOpportunity } from "../adaptive-window-policy.js";
+import { ADAPTIVE_CHARGING_SOLAR_HEADROOM_CLEAR_CHECKS, ADAPTIVE_CHARGING_EXPORT_COHERENT_CHECKS, ADAPTIVE_CHARGING_EXPORT_METER_ONLY_CHECKS, ADAPTIVE_CHARGING_EXPORT_THRESHOLD_W, ControlStatus, ExportEvidence, PlanLike, StateLike } from "./shared.js";
 import { batteryChargingWatts } from "../automation-rules.js";
 import { finiteNumberOrNull } from "../numbers.js";
 import { selectedFuelCellReading, numericMetric } from "../telemetry.js";
@@ -12,9 +13,7 @@ export function adaptiveChargingWindowSolarOpportunity(
   if (!Number.isFinite(windowStartMs) || !Number.isFinite(windowEndMs) || windowEndMs <= windowStartMs) {
     return { available: false, predictedSolarWh: 0, predictedSurplusWh: 0, peakSurplusW: 0 };
   }
-  let predictedSolarWh = 0;
-  let predictedSurplusWh = 0;
-  let peakSurplusW = 0;
+  const intervals = [];
   const fuelCellActive = plan?.fuelCellModel?.influence === "active";
   for (const interval of plan?.timeline ?? []) {
     const intervalStartMs = new Date(String(interval.start ?? "")).getTime();
@@ -26,19 +25,14 @@ export function adaptiveChargingWindowSolarOpportunity(
     const solarW = Math.max(0, Number(interval.solarW) || 0);
     const fuelCellW = fuelCellActive ? Math.max(0, Number(interval.fuelCellP20W) || 0) : 0;
     const demandW = Math.max(0, Number(interval.demandW) || 0);
-    const surplusW = Math.max(0, solarW + fuelCellW - demandW);
-    predictedSolarWh += solarW * durationHours;
-    predictedSurplusWh += surplusW * durationHours;
-    peakSurplusW = Math.max(peakSurplusW, surplusW);
+    intervals.push({
+      startMs: Math.max(windowStartMs, intervalStartMs),
+      endMs: Math.min(windowEndMs, intervalEndMs),
+      solarKwh: solarW * durationHours / 1000,
+      netKwh: (solarW + fuelCellW - demandW) * durationHours / 1000,
+    });
   }
-  return {
-    available: predictedSolarWh >= ADAPTIVE_CHARGING_MIN_SOLAR_WH
-      && predictedSurplusWh >= ADAPTIVE_CHARGING_MIN_SOLAR_SURPLUS_WH
-      && peakSurplusW >= ADAPTIVE_CHARGING_MIN_SOLAR_SURPLUS_W,
-    predictedSolarWh: Math.round(predictedSolarWh),
-    predictedSurplusWh: Math.round(predictedSurplusWh),
-    peakSurplusW: Math.round(peakSurplusW),
-  };
+  return discountedWindowSolarOpportunity(intervals);
 }
 
 export function updateAdaptiveChargingSolarHeadroomHold(state: StateLike, liveExportNeedsHeadroom: boolean, now: Date = new Date()) {

@@ -1,3 +1,4 @@
+import { solarWindowPolicy } from "../domain/adaptive-window-policy.js";
 import type { AdaptiveChargingState } from "../domain/adaptive-state.js";
 import {
   adaptiveChargingExportEvidence,
@@ -11,7 +12,7 @@ import type { AdaptiveEvaluationStatus } from "./automation-orchestrator.js";
 
 type DiscountedWindow = NonNullable<ReturnType<typeof discountedBandOccurrence>>;
 type SolarOpportunity = ReturnType<typeof adaptiveChargingWindowSolarOpportunity>;
-export const ADAPTIVE_CHARGING_SOLAR_WINDOW_DISCHARGE_BUDGET_PERCENT = 2;
+
 
 export interface AdaptiveSolarHeadroomResult {
   solarOpportunity: SolarOpportunity;
@@ -35,19 +36,11 @@ export async function evaluateAdaptiveSolarHeadroom(
   const solarOpportunity = adaptiveChargingWindowSolarOpportunity(state.plan, activeDiscountedWindow);
   const solarWindowPeakSoc = state.activeWindowExecution?.peakSocPercent
     ?? state.activeWindowExecution?.startSocPercent;
-  const solarWindowSocDrop = Number.isFinite(solarWindowPeakSoc) && Number.isFinite(soc)
-    ? Number(solarWindowPeakSoc) - Number(soc)
-    : 0;
-  const solarWindowDischargeBudgetExceeded = solarOpportunity.available
-    && solarWindowSocDrop >= ADAPTIVE_CHARGING_SOLAR_WINDOW_DISCHARGE_BUDGET_PERCENT;
-  const solarResponsiveWindow = solarOpportunity.available && !solarWindowDischargeBudgetExceeded;
   const activeWindowTargetSoc = activeDiscountedWindow
     ? state.plan?.windows?.find((window) => window.start === activeDiscountedWindow.start
       && window.end === activeDiscountedWindow.end)?.targetSocPercent
     : null;
-  const activeWindowTargetReached = Number.isFinite(activeWindowTargetSoc)
-    && Number.isFinite(soc)
-    && Number(soc) >= Number(activeWindowTargetSoc);
+  const policy = solarWindowPolicy(solarOpportunity.available, solarWindowPeakSoc, soc, activeWindowTargetSoc);
   const exportEvidence = adaptiveChargingExportEvidence(status);
   const exportConfirmation = updateAdaptiveChargingExportConfirmation(state, exportEvidence, now);
   const liveExportNeedsHeadroom = exportConfirmation.confirmed;
@@ -100,10 +93,7 @@ export async function evaluateAdaptiveSolarHeadroom(
   }
   return {
     solarOpportunity,
-    solarWindowSocDrop,
-    solarWindowDischargeBudgetExceeded,
-    solarResponsiveWindow,
-    activeWindowTargetReached,
+    ...policy,
     liveExportNeedsHeadroom,
     solarHeadroomHold,
   };

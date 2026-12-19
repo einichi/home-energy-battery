@@ -227,6 +227,11 @@ export function buildAdaptiveChargingPlan({
   const demandPredictions = [...demandByDay.values()].map((prediction) => prediction.home);
   const standbyWindowEnd = state.standbyHoldUntil
     ?? (state.owner === "adaptiveCharging" ? state.activeSlot?.windowEnd : null);
+  const execution = state.activeWindowExecution;
+  const initialWindowPeakSocPercent = execution && timeline[0]?.band
+    && Date.parse(execution.windowStart ?? "") === timeline[0].rateWindowStartMs
+    && Date.parse(execution.windowEnd ?? "") === timeline[0].rateWindowEndMs
+    ? execution.peakSocPercent : null;
   const optimized = planChronologicalDiscountedCharging({
     timeline,
     currentStoredKwh: initialStoredKwh,
@@ -240,17 +245,20 @@ export function buildAdaptiveChargingPlan({
     roundTripEfficiency: Number(config.batteryCapabilities?.roundTripEfficiency) || 1,
     displacedRateYenPerKwh: Number(config.standardRateYenPerKwh),
     standbyWindowEnd,
+    initialWindowPeakSocPercent,
     windowSummaries: state.windowSummaries,
   });
   const timelineView = buildAdaptiveChargingTimelineView({
     timeline,
     slots: optimized.slots,
+    windows: optimized.windows,
     initialStoredKwh,
     floorKwh: dischargeFloorKwh,
     capacityKwh,
     chargeToStoredRatio: batteryModel.chargeToStoredRatio,
     maximumChargeWatts,
     standbyWindowEnd,
+    initialWindowPeakSocPercent,
     config,
   });
   const planStatus = discountedPlanStatus(optimized);
@@ -269,6 +277,7 @@ export function buildAdaptiveChargingPlan({
     currentSocPercent: soc,
     dischargeLimitPercent: dischargeLimit,
     dischargeLimitReadAt: new Date(dischargeLimitReadAt).toISOString(),
+    ...(initialWindowPeakSocPercent != null ? { initialWindowPeakSocPercent } : {}),
     ...(standbyWindowEnd ? { standbyWindowEnd } : {}),
     targetSocPercent: Number(config.adaptiveCharging.targetSocPercent),
     expectedSunsetSocPercent,

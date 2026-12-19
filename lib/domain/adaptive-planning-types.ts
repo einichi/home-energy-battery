@@ -92,6 +92,7 @@ export interface ChronologicalPlan {
   expectedEndStoredKwh: number;
 }
 export interface AdaptivePlanningState {
+  activeWindowExecution?: { windowStart?: string | null; windowEnd?: string | null; peakSocPercent?: number | null } | null;
   awayFuelCell?: AwayFuelCellEvidence | null;
   forecast: SolarForecast | null;
   historicalWeather?: SolarForecastHour[];

@@ -12,23 +12,15 @@
     "reason": null,
     "createdAt": "2026-01-01T00:00:00.000Z",
     "forecastFetchedAt": "2026-01-01T00:00:00.000Z",
-    "slots": [
-      {
-        "start": "2026-01-02T00:55:32.659Z",
-        "end": "2026-01-02T03:00:00.000Z",
-        "targetWh": 3771,
-        "label": "Night",
-        "yenPerKwh": 12
-      }
-    ],
-    "timelineLength": 61,
+    "slots": [],
+    "timelineLength": 60,
     "currentSocPercent": 50,
     "targetSocPercent": 100,
     "expectedSunsetSocPercent": 100,
     "predictedSolarKwh": 16.25400000000001,
     "predictedDemandKwh": 16.499999999999996,
     "predictedSurplusKwh": 8.474,
-    "plannedChargeKwh": 3.771,
+    "plannedChargeKwh": 0,
     "demandHistory": {
       "recordedDayCount": 12,
       "validDayCount": 12,
