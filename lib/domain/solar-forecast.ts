@@ -1,3 +1,4 @@
+import { finiteNumberOrNull } from "./numbers.js";
 import { accumulatePower, localBucketStart, powerMeasurement, type PowerBucket, type PowerSample } from "./history-measurements.js";
 import type { ApplicationConfig } from "../contracts/configuration.js";
 import { median } from "./statistics.js";
@@ -97,11 +98,6 @@ function recordValue(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
 }
 
-function optionalNumber(value: unknown): number | null {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
-
 function optionalString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
@@ -117,7 +113,7 @@ function indexedNumber(value: unknown, index: number): number {
 
 function indexedOptionalNumber(value: unknown, index: number): number | undefined {
   if (!Array.isArray(value)) return undefined;
-  return optionalNumber(value[index]) ?? undefined;
+  return finiteNumberOrNull(value[index]) ?? undefined;
 }
 
 function indexedOptionalString(value: unknown, index: number): string | null {
@@ -175,20 +171,25 @@ export function parseOpenMeteoForecast(data: unknown, fetchedAt: DateInput = new
   return {
     fetchedAt: (fetchedAt instanceof Date ? fetchedAt : new Date(fetchedAt)).toISOString(),
     timezone: optionalString(root.timezone),
-    utcOffsetSeconds: optionalNumber(root.utc_offset_seconds),
-    latitude: optionalNumber(root.latitude),
-    longitude: optionalNumber(root.longitude),
+    utcOffsetSeconds: finiteNumberOrNull(root.utc_offset_seconds),
+    latitude: finiteNumberOrNull(root.latitude),
+    longitude: finiteNumberOrNull(root.longitude),
     hours,
     days,
   };
 }
 
 export function temperatureByDayFromWeather(hours: readonly WeatherHourInput[] = []): Map<string, number> {
-  const grouped = new Map<string, number[]>();
+  // Later forecast readings supersede overlapping historical observations.
+  const byTime = new Map<number, number>();
   for (const hour of hours) {
-    const value = Number(hour.temperatureC);
-    if (!Number.isFinite(value)) continue;
-    const key = String(hour.time ?? hour.timestamp).slice(0, 10);
+    const value = finiteNumberOrNull(hour.temperatureC);
+    const at = new Date(hour.timestamp ?? hour.time ?? NaN).getTime();
+    if (value !== null && Number.isFinite(at)) byTime.set(at, value);
+  }
+  const grouped = new Map<string, number[]>();
+  for (const [at, value] of byTime) {
+    const key = localDayKey(at);
     const values = grouped.get(key) ?? [];
     values.push(value);
     grouped.set(key, values);
@@ -309,21 +310,38 @@ export function dailySolarForecastIssues(
   const marginPercent = Math.max(0, Number(config.adaptiveCharging.forecastMarginPercent) || 0);
   const marginFactor = Math.max(0, 1 - marginPercent / 100);
   const peakW = Math.max(0, Number(config.adaptiveCharging.arrayPeakKw) || 0) * 1000;
-  const targetDates = new Set([
-    ...(forecast.days ?? []).map((day) => day.date),
-    ...(forecast.hours ?? []).map((hour) => localDayKey(hour.timestamp ?? hour.time ?? Number.NaN)),
-  ].filter((value): value is string => Boolean(value)));
+  // Irradiance describes the preceding hour, including at local midnight.
+  const byEnd = new Map<number, number>();
+  for (const hour of forecast.hours ?? []) {
+    const end = new Date(hour.timestamp ?? hour.time ?? NaN).getTime();
+    if (Number.isFinite(end) && Number.isFinite(hour.tiltedIrradianceWm2) && hour.tiltedIrradianceWm2 >= 0) {
+      byEnd.set(end, hour.tiltedIrradianceWm2);
+    }
+  }
+  const targetDates = new Set([...byEnd.keys()].map((end) => localDayKey(end - 1)));
   const issues: DailySolarForecastIssue[] = [];
   for (const targetDate of [...targetDates].sort()) {
     const range = localDayRange(targetDate);
     if (!range) continue;
+    const day = forecast.days?.find((item) => item.date === targetDate);
+    const sunrise = Date.parse(day?.sunrise ?? "");
+    const sunset = Date.parse(day?.sunset ?? "");
+    // A truncated model run cannot be scored against a full day's generation.
+    let complete = true;
+    for (let end = range.start.getTime() + 3_600_000; end <= range.end.getTime(); end += 3_600_000) {
+      if (end <= sunrise || end - 3_600_000 >= sunset) continue;
+      if (!byEnd.has(end)) {
+        complete = false;
+        break;
+      }
+    }
+    if (!complete) continue;
     let rawPredictedKwh = 0;
     let predictedKwh = 0;
-    for (const hour of forecast.hours ?? []) {
-      const timestamp = new Date(hour.timestamp ?? hour.time ?? Number.NaN);
-      if (Number.isNaN(timestamp.getTime()) || localDayKey(timestamp) !== targetDate) continue;
-      const factor = solarCalibrationFactor(calibration, timestamp);
-      const rawW = solarPowerFromIrradiance(hour.tiltedIrradianceWm2, config, factor);
+    for (const [end, irradiance] of byEnd) {
+      if (end <= range.start.getTime() || end > range.end.getTime()) continue;
+      const factor = solarCalibrationFactor(calibration, end - 1_800_000);
+      const rawW = solarPowerFromIrradiance(irradiance, config, factor);
       rawPredictedKwh += rawW / 1000;
       predictedKwh += applySolarForecastBias(rawW, peakW, {
         learned: accuracy.learned,
@@ -357,12 +375,7 @@ export function forecastHourForInterval(
 ): SolarForecastHour | null {
   const midpoint = (new Date(start).getTime() + new Date(end).getTime()) / 2;
   const target = Math.ceil(midpoint / 3_600_000) * 3_600_000;
-  let best: { hour: SolarForecastHour; distance: number } | null = null;
-  for (const hour of forecast?.hours ?? []) {
-    const distance = Math.abs(new Date(hour.timestamp).getTime() - target);
-    if (!best || distance < best.distance) best = { hour, distance };
-  }
-  return best?.hour ?? null;
+  return forecast?.hours?.find((hour) => new Date(hour.timestamp).getTime() === target) ?? null;
 }
 
 export function nextPlanningBoundary(time: DateInput, end: DateInput, intervalMinutes = 30): number {

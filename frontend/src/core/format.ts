@@ -116,8 +116,15 @@ export function formatChartTime(timestamp: string, includeDate = false): string 
 export function formatFreshness(timestamp?: string, now = Date.now()): string {
   const readAt = timestamp ? new Date(timestamp).getTime() : Number.NaN;
   if (!Number.isFinite(readAt)) return formattingLocale === "ja" ? "最初の計測を待っています" : "Waiting for the first reading";
+  if (readAt - now > 60_000) {
+    return formattingLocale === "ja" ? "計測時刻が未来です。時計を確認してください" : "Reading is in the future. Check the clock.";
+  }
   const seconds = Math.max(0, Math.round((now - readAt) / 1000));
   if (seconds < 5) return formattingLocale === "ja" ? "たった今更新" : "Updated just now";
   if (seconds < 60) return formattingLocale === "ja" ? `${seconds}秒前に更新` : `Updated ${seconds} sec ago`;
-  return formattingLocale === "ja" ? `${Math.round(seconds / 60)}分前に更新` : `Updated ${Math.round(seconds / 60)} min ago`;
+  if (seconds >= 3600) {
+    return formattingLocale === "ja" ? `${formatDateTime(timestamp)} に更新` : `Updated ${formatDateTime(timestamp)}`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  return formattingLocale === "ja" ? `${minutes}分前に更新` : `Updated ${minutes} min ago`;
 }

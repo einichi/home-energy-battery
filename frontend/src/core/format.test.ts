@@ -19,6 +19,9 @@ describe("energy formatting", () => {
   it("formats SOC and freshness without presenting absent data as live", () => {
     expect(formatSoc(null)).toBe("—");
     expect(formatSoc(67.6)).toBe("68%");
+    const now = Date.parse("2026-09-12T02:00:00Z");
+    expect(formatFreshness("2026-09-12T02:02:00Z", now)).toContain("future");
+    expect(formatFreshness("2026-09-12T00:00:00Z", now)).toContain("2026");
     expect(formatFreshness()).toBe("Waiting for the first reading");
     expect(formatFreshness("2026-09-12T00:00:00.000Z", Date.parse("2026-09-12T00:00:42.000Z"))).toBe("Updated 42 sec ago");
   });

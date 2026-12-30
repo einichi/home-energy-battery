@@ -36,6 +36,7 @@ import {
 import {
   applySolarForecastBias,
   dailySolarForecastIssues,
+  temperatureByDayFromWeather,
   forecastHourForInterval,
   learnedSolarFactor,
   nextPlanningBoundary,
@@ -763,12 +764,30 @@ const forecastIssueTimezone = process.env.TZ;
 
 process.env.TZ = "Asia/Tokyo";
 
+const weather = parseOpenMeteoForecast({ hourly: {
+  time: ["2026-07-11T01:00", "2026-07-11T02:00", "2026-07-11T03:00"],
+  temperature_2m: [null, 0, 10],
+} });
+assert.equal(weather.hours[0].temperatureC, undefined);
+assert.equal(temperatureByDayFromWeather([
+  ...weather.hours,
+  { timestamp: "2026-07-10T18:00:00Z", temperatureC: 20 },
+  { timestamp: "2026-07-10T19:00:00Z", temperatureC: null },
+]).get("2026-07-11"), 10);
+assert.equal(forecastHourForInterval(weather, "2026-07-11T03:00", "2026-07-11T03:30"), null);
+
 const forecastIssues = dailySolarForecastIssues({
   fetchedAt: "2026-07-10T12:00:00.000Z",
-  days: [{ date: "2026-07-11" }],
+  days: [
+    { date: "2026-07-11", sunrise: "2026-07-11T05:15", sunset: "2026-07-11T18:30" },
+    { date: "2026-07-12", sunrise: "2026-07-12T05:15", sunset: "2026-07-12T18:30" },
+  ],
   hours: [
-    { timestamp: "2026-07-11T03:00:00.000Z", tiltedIrradianceWm2: 500 },
-    { timestamp: "2026-07-11T04:00:00.000Z", tiltedIrradianceWm2: 500 },
+    ...Array.from({ length: 14 }, (_, index) => ({
+      timestamp: new Date(2026, 6, 11, index + 6).toISOString(),
+      tiltedIrradianceWm2: index === 6 || index === 7 ? 500 : 0,
+    })),
+    { timestamp: "2026-07-12T06:00", tiltedIrradianceWm2: 100 },
   ],
 }, {
   adaptiveCharging: {
